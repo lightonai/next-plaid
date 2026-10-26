@@ -8,38 +8,12 @@ pub fn extract_text_units(path: &Path, source: &str, lang: Language) -> Vec<Code
     let lines: Vec<&str> = source.lines().collect();
 
     match lang {
-        Language::Markdown => extract_markdown_units(path, &lines),
+        Language::Markdown => super::markdown::extract_markdown_units(path, source),
         Language::Latex => super::latex::extract_latex_units(path, source),
         Language::Xml => super::xml::extract_xml_units(path, source),
         // All other text formats: treat as plain text documents
         _ => extract_plain_text_units(path, &lines, lang),
     }
-}
-
-/// Extract units from markdown files - one document per file.
-fn extract_markdown_units(path: &Path, lines: &[&str]) -> Vec<CodeUnit> {
-    if lines.is_empty() || lines.iter().all(|l| l.trim().is_empty()) {
-        return Vec::new();
-    }
-
-    let title = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("document")
-        .to_string();
-
-    let end_line = lines.len();
-    let unit = create_text_unit(
-        path,
-        &title,
-        1,
-        end_line,
-        Language::Markdown,
-        UnitType::Document,
-        lines,
-    );
-
-    vec![unit]
 }
 
 /// Extract units from plain text files - one unit per file.
