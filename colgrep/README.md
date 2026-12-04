@@ -820,7 +820,7 @@ ColGREP automatically detects and repairs index/metadata desync from interrupted
 
 A few extensions are shared by unrelated languages; colgrep reads the start of the file to tell them apart: `.m` (Objective-C or MATLAB), `.cl` (Common Lisp or OpenCL), `.v` (Verilog or Coq, indexed as text), `.sls` (Scheme or SaltStack YAML), `.pp` (Pascal or Puppet, skipped), and `.d` (D, or a compiler-generated dependency file, skipped).
 
-### Text & Config (11 formats, document-level extraction)
+### Text & Config (11 formats)
 
 | Format | Extensions |
 |---|---|
@@ -835,6 +835,8 @@ A few extensions are shared by unrelated languages; colgrep reads the start of t
 | JSON | `.json`, `.jsonc`, `.json5` |
 | Dockerfile | `Dockerfile` |
 | Makefile | `Makefile`, `.mk` |
+
+Markdown is split into one section per heading (long sections are cut at paragraph breaks, and tables and code blocks are kept whole where they fit). Indexes built before this change keep one unit per unchanged markdown file; run `colgrep clear` once (or `colgrep clear --all`) to re-index.
 
 ---
 
