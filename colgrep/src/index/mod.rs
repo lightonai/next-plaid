@@ -176,8 +176,7 @@ fn delete_files_from_index_inner(
     Ok(ids.len())
 }
 
-/// Decide whether a sibling worktree's index directory is a usable seed source, returning its
-/// loaded [`IndexState`] when so (and `None` otherwise).
+/// Load a complete index state suitable for worktree seeding or a scoped refresh.
 ///
 /// A source is usable only if it is a **complete**, current-version, non-dirty index:
 /// - No `.building` marker. A resumable build writes `metadata.json` and checkpoints state with
@@ -188,7 +187,7 @@ fn delete_files_from_index_inner(
 /// - `metadata.json` present and a filtering DB present (rules out absent/stale-format stores
 ///   that `index()` would discard anyway).
 /// - State loads, is non-empty, has a compatible index format, and isn't dirty.
-fn seed_source_state(src_dir: &Path) -> Option<IndexState> {
+fn complete_index_state(src_dir: &Path) -> Option<IndexState> {
     if src_dir.join(BUILDING_MARKER).exists() {
         return None;
     }
@@ -448,6 +447,7 @@ struct IndexedChunkForMetadata {
 }
 
 struct ChunkPipelineConfig<'a> {
+    source_path: &'a Path,
     index_chunk_size: usize,
     pool_factor: Option<usize>,
     index_path: &'a str,
@@ -538,6 +538,7 @@ fn run_encode_stage(
     receiver: mpsc::Receiver<TokenizedChunk>,
     sender: mpsc::SyncSender<RawEncodedChunk>,
     model: Colbert,
+    source_path: &Path,
 ) -> Result<()> {
     while let Ok(chunk) = receiver.recv() {
         // Stop pulling new work promptly on Ctrl+C instead of draining the whole
@@ -551,7 +552,8 @@ fn run_encode_stage(
         // partial chunk is dropped uncommitted — `state.json` is only saved per
         // completed checkpoint batch and `build_resumable` trims any partial write on
         // the next run — so this stays safe and resumable, just near-immediate.
-        let cancel = || is_interrupted_outside_critical();
+        let cancel =
+            || is_interrupted_outside_critical() || matches!(source_path.try_exists(), Ok(false));
         let raw_embeddings = match model
             .encode_prepared_document_batches_cancellable(chunk.prepared_batches, Some(&cancel))
         {
@@ -932,6 +934,7 @@ fn run_chunk_pipeline(
 ) -> Result<bool> {
     let mut was_interrupted = false;
     let ChunkPipelineConfig {
+        source_path,
         index_chunk_size,
         pool_factor,
         index_path,
@@ -954,9 +957,10 @@ fn run_chunk_pipeline(
         .spawn(move || run_tokenize_stage(tokenize_rx, encode_tx, tokenize_model))
         .context("Failed to spawn tokenize stage thread")?;
     let encode_model = model.clone();
+    let encode_source = source_path.to_path_buf();
     let encode_handle = thread::Builder::new()
         .name("colgrep-encode".to_string())
-        .spawn(move || run_encode_stage(encode_rx, pool_tx, encode_model))
+        .spawn(move || run_encode_stage(encode_rx, pool_tx, encode_model, &encode_source))
         .context("Failed to spawn encode stage thread")?;
     let pool_handle = thread::Builder::new()
         .name("colgrep-pool".to_string())
@@ -1430,6 +1434,7 @@ impl IndexBuilder {
     /// With `--force-gpu`, failures produce a clear error instead of the raw ONNX message.
     fn run_encoding_pipeline(
         &mut self,
+        scope: &Path,
         sorted_units: &[SortedUnit],
         index_chunk_size: usize,
         pool_factor: Option<usize>,
@@ -1447,10 +1452,12 @@ impl IndexBuilder {
             ..Default::default()
         };
 
+        let source_path = self.project_root.join(scope);
         let result = run_chunk_pipeline(
             self.model().clone(),
             sorted_units,
             ChunkPipelineConfig {
+                source_path: &source_path,
                 index_chunk_size,
                 pool_factor,
                 index_path,
@@ -1459,6 +1466,13 @@ impl IndexBuilder {
                 pb,
             },
         );
+
+        std::fs::metadata(&source_path).with_context(|| {
+            format!(
+                "Indexing source is no longer available: {}",
+                source_path.display()
+            )
+        })?;
 
         #[cfg(feature = "_cuda")]
         if let Err(gpu_err) = result {
@@ -1495,6 +1509,7 @@ impl IndexBuilder {
                     self.model().clone(),
                     sorted_units,
                     ChunkPipelineConfig {
+                        source_path: &source_path,
                         index_chunk_size,
                         pool_factor,
                         index_path,
@@ -1841,6 +1856,49 @@ impl IndexBuilder {
         self.run_indexing(languages, force).map(Some)
     }
 
+    /// Refresh a file or subtree in an existing shared index, without waiting on
+    /// another writer or starting maintenance that would re-embed the parent.
+    pub fn try_refresh_subpath(&mut self, scope: &Path) -> Result<Option<UpdateStats>> {
+        anyhow::ensure!(
+            !scope.as_os_str().is_empty()
+                && scope
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "Expected a project-relative search path"
+        );
+        let Some(_lock) = try_acquire_index_lock(&self.index_dir)? else {
+            return Ok(None);
+        };
+        let maintenance_hint = || {
+            format!(
+                "The shared index requires project-wide maintenance. Run: colgrep init \"{}\"",
+                self.project_root.display()
+            )
+        };
+        let state = complete_index_state(&self.index_dir).with_context(maintenance_hint)?;
+        let vector_dir = get_vector_index_path(&self.index_dir);
+        let metadata = Metadata::load_from_path(&vector_dir).with_context(maintenance_hint)?;
+        let index_path = vector_dir.to_str().context("Non-UTF-8 index directory")?;
+        let indexed_rows = filtering::count(index_path).with_context(maintenance_hint)?;
+        anyhow::ensure!(
+            metadata.binary == self.binary && indexed_rows <= metadata.num_documents,
+            "{}",
+            maintenance_hint()
+        );
+
+        let plan = self.compute_update_plan(&state, None, scope)?;
+        let target = self.project_root.join(scope);
+        std::fs::metadata(&target)
+            .with_context(|| format!("Search path is no longer available: {}", target.display()))?;
+        if self.binary && (!plan.added.is_empty() || !plan.changed.is_empty()) {
+            anyhow::bail!(
+                "Binary indexes require a full rebuild to add or change files. {}",
+                maintenance_hint()
+            );
+        }
+        self.apply_update_plan(&state, plan, scope).map(Some)
+    }
+
     /// Index only specific files (for filtered search).
     /// Only indexes files that are not already in the index or have changed.
     /// Returns the number of files that were indexed.
@@ -2022,6 +2080,7 @@ impl IndexBuilder {
 
         let sorted_units = prepare_units_for_encoding(&new_units, index_chunk_size);
         let was_interrupted = self.run_encoding_pipeline(
+            Path::new(""),
             &sorted_units,
             index_chunk_size,
             pool_factor,
@@ -2050,7 +2109,7 @@ impl IndexBuilder {
     /// Scan files matching glob patterns (e.g., "*.py", "*.rs")
     /// Returns relative paths from project root
     pub fn scan_files_matching_patterns(&self, patterns: &[String]) -> Result<Vec<PathBuf>> {
-        let (all_files, _skipped) = self.scan_files(None)?;
+        let (all_files, _skipped) = self.scan_files(None, Path::new(""))?;
 
         if patterns.is_empty() {
             return Ok(all_files);
@@ -2112,7 +2171,7 @@ impl IndexBuilder {
             };
             // Validate the sibling holds a complete, format-compatible, non-dirty index that
             // isn't mid-build. Skip otherwise so we never seed from a half-built or stale store.
-            let Some(mut src_state) = seed_source_state(src_dir) else {
+            let Some(mut src_state) = complete_index_state(src_dir) else {
                 continue;
             };
             let src_vector = get_vector_index_path(src_dir);
@@ -2186,7 +2245,7 @@ impl IndexBuilder {
             let _ = self.repair_index_db_sync(&index_dir);
         }
 
-        let (scanned, skipped) = self.scan_files(languages)?;
+        let (scanned, skipped) = self.scan_files(languages, Path::new(""))?;
         let scanned_set: HashSet<PathBuf> = scanned.iter().cloned().collect();
 
         // Drop files that disappeared since a prior partial run.
@@ -2420,6 +2479,7 @@ impl IndexBuilder {
         let pool_factor = self.resolve_pool_factor(batch_units.len());
         let sorted_units = prepare_units_for_encoding(batch_units, index_chunk_size);
         let was_interrupted = self.run_encoding_pipeline(
+            Path::new(""),
             &sorted_units,
             index_chunk_size,
             pool_factor,
@@ -2445,7 +2505,7 @@ impl IndexBuilder {
             std::fs::remove_dir_all(&old_path)?;
         }
 
-        let (files, skipped) = self.scan_files(languages)?;
+        let (files, skipped) = self.scan_files(languages, Path::new(""))?;
         let mut state = IndexState::default();
         let mut all_units: Vec<CodeUnit> = Vec::new();
 
@@ -2558,9 +2618,8 @@ impl IndexBuilder {
         old_state: &IndexState,
         languages: Option<&[Language]>,
     ) -> Result<UpdateStats> {
-        let plan = self.compute_update_plan(old_state, languages)?;
+        let plan = self.compute_update_plan(old_state, languages, Path::new(""))?;
         let index_dir = get_vector_index_path(&self.index_dir);
-        let index_path = index_dir.to_str().unwrap();
 
         // Binary indexes cannot take incremental appends (next-plaid re-encodes
         // appends through the residual codec, which would corrupt a 1-bit sign
@@ -2584,6 +2643,18 @@ impl IndexBuilder {
             }
         }
 
+        self.apply_update_plan(old_state, plan, Path::new(""))
+    }
+
+    fn apply_update_plan(
+        &mut self,
+        old_state: &IndexState,
+        plan: UpdatePlan,
+        scope: &Path,
+    ) -> Result<UpdateStats> {
+        let index_dir = get_vector_index_path(&self.index_dir);
+        let index_path = index_dir.to_str().unwrap();
+
         // 0. Clean up orphaned entries (files in index but not on disk).
         // This handles directory deletion/rename and any inconsistencies, but it
         // queries every distinct file in the metadata DB and stats each one — too
@@ -2591,7 +2662,7 @@ impl IndexBuilder {
         // common case; the periodic trigger is a safety net for true desyncs.
         let should_cleanup = !plan.deleted.is_empty()
             || (old_state.search_count > 0 && old_state.search_count.is_multiple_of(50));
-        let orphaned_deleted = if should_cleanup {
+        let orphaned_deleted = if scope.as_os_str().is_empty() && should_cleanup {
             self.cleanup_orphaned_entries(index_path)?
         } else {
             0
@@ -2663,7 +2734,7 @@ impl IndexBuilder {
         let stale_paths: Vec<PathBuf> = state
             .files
             .keys()
-            .filter(|p| !self.project_root.join(p).exists())
+            .filter(|p| p.starts_with(scope) && !self.project_root.join(p).exists())
             .cloned()
             .collect();
         for path in stale_paths {
@@ -2771,6 +2842,7 @@ impl IndexBuilder {
 
             let sorted_units = prepare_units_for_encoding(&new_units, index_chunk_size);
             let pipeline_interrupted = self.run_encoding_pipeline(
+                scope,
                 &sorted_units,
                 index_chunk_size,
                 pool_factor,
@@ -2780,6 +2852,9 @@ impl IndexBuilder {
             was_interrupted |= pipeline_interrupted;
 
             pb.finish_and_clear();
+        } else if !plan.changed.is_empty() {
+            // A scoped refresh can consist solely of a file that was emptied.
+            delete_files_from_index(index_path, &plan.changed)?;
         }
 
         if was_interrupted || is_interrupted() {
@@ -2800,7 +2875,11 @@ impl IndexBuilder {
         })
     }
 
-    fn scan_files(&self, languages: Option<&[Language]>) -> Result<(Vec<PathBuf>, usize)> {
+    fn scan_files(
+        &self,
+        languages: Option<&[Language]>,
+        scope: &Path,
+    ) -> Result<(Vec<PathBuf>, usize)> {
         // Load user-configured ignore/include overrides from persistent config
         let config = crate::config::Config::load().unwrap_or_default();
 
@@ -2810,6 +2889,7 @@ impl IndexBuilder {
             &config.extra_ignore,
             &config.force_include,
             &config.force_include_dirs_for(&self.project_root),
+            scope,
         ))
     }
 }
@@ -2828,6 +2908,7 @@ fn scan_project_files(
     extra_ignore: &[String],
     force_include: &[String],
     force_include_dirs: &[PathBuf],
+    scope: &Path,
 ) -> (Vec<PathBuf>, usize) {
     let mut files = Vec::new();
     let mut skipped = 0;
@@ -2836,6 +2917,7 @@ fn scan_project_files(
         extra_ignore,
         force_include,
         force_include_dirs,
+        scope,
     ) {
         for entry in walker.filter_map(|e| e.ok()) {
             match indexable_file(project_root, &entry) {
@@ -2886,6 +2968,7 @@ pub fn count_units_up_to(project_root: &Path, limit: usize, budget: Duration) ->
         &config.extra_ignore,
         &config.force_include,
         &config.force_include_dirs_for(project_root),
+        Path::new(""),
     );
     for entry in walks.into_iter().flatten().filter_map(Result::ok) {
         if Instant::now() > deadline {
@@ -2915,41 +2998,37 @@ fn project_walks(
     extra_ignore: &[String],
     force_include: &[String],
     force_include_dirs: &[PathBuf],
+    scope: &Path,
 ) -> Vec<ignore::Walk> {
-    let root = project_root.to_path_buf();
-    let extra = extra_ignore.to_vec();
-    let force = force_include.to_vec();
-    let mut walks = vec![WalkBuilder::new(project_root)
-        .hidden(false) // Handle hidden files manually in should_ignore (with .github exception)
-        .git_ignore(true)
-        .follow_links(false) // Explicitly prevent symlink traversal outside project
-        .filter_entry(move |entry| {
-            // Only apply ignore rules to path components relative to the project root.
-            // The project root itself is always trusted (the user explicitly chose it),
-            // so hidden-directory filtering must not reject ancestor path components.
-            match entry.path().strip_prefix(&root) {
-                Ok(rel) if rel.as_os_str().is_empty() => true, // root entry itself
-                Ok(rel) => !should_ignore(rel, &extra, &force),
-                Err(_) => !should_ignore(entry.path(), &extra, &force), // fallback (shouldn't happen)
-            }
-        })
-        .build()];
-
-    for covered in force_include_dirs {
-        let sub_root = project_root.join(covered);
-        if !sub_root.is_dir() {
-            continue;
-        }
-        let root = sub_root.clone();
+    // Walk from the usual roots to inherit their ignore files, pruning siblings
+    // before descent. An empty scope admits the whole project.
+    let scoped_root = project_root.join(scope);
+    let build = |mut builder: WalkBuilder, root: &Path| {
+        let root = root.to_path_buf();
+        let target = scoped_root.clone();
         let extra = extra_ignore.to_vec();
         let force = force_include.to_vec();
-        let mut builder = force_include_dir_walk_builder(&sub_root);
-        builder.filter_entry(move |entry| match entry.path().strip_prefix(&root) {
-            Ok(rel) if rel.as_os_str().is_empty() => true,
-            Ok(rel) => !should_ignore(rel, &extra, &force),
-            Err(_) => false,
+        builder.filter_entry(move |entry| {
+            let path = entry.path();
+            (path.starts_with(&target) || target.starts_with(path))
+                && path.strip_prefix(&root).is_ok_and(|rel| {
+                    rel.as_os_str().is_empty() || !should_ignore(rel, &extra, &force)
+                })
         });
-        walks.push(builder.build());
+        builder.build()
+    };
+    let mut main = WalkBuilder::new(project_root);
+    main.hidden(false).git_ignore(true).follow_links(false);
+    let mut walks = vec![build(main, project_root)];
+
+    for covered in force_include_dirs {
+        if !covered.starts_with(scope) && !scope.starts_with(covered) {
+            continue;
+        }
+        let sub_root = project_root.join(covered);
+        if sub_root.is_dir() {
+            walks.push(build(force_include_dir_walk_builder(&sub_root), &sub_root));
+        }
     }
     walks
 }
@@ -3297,8 +3376,9 @@ impl IndexBuilder {
         &self,
         state: &IndexState,
         languages: Option<&[Language]>,
+        scope: &Path,
     ) -> Result<UpdatePlan> {
-        let (current_files, _skipped) = self.scan_files(languages)?;
+        let (current_files, _skipped) = self.scan_files(languages, scope)?;
         let current_set: HashSet<_> = current_files.iter().cloned().collect();
 
         let mut plan = UpdatePlan::default();
@@ -3367,7 +3447,7 @@ impl IndexBuilder {
         }
 
         for path in state.files.keys() {
-            if !current_set.contains(path) {
+            if path.starts_with(scope) && !current_set.contains(path) {
                 plan.deleted.push(path.clone());
             }
         }
@@ -3440,6 +3520,7 @@ impl IndexBuilder {
         let sorted_units = prepare_units_for_encoding(units, index_chunk_size);
         self.ensure_model_created(units.len())?;
         let was_interrupted = self.run_encoding_pipeline(
+            Path::new(""),
             &sorted_units,
             index_chunk_size,
             pool_factor,
@@ -3458,7 +3539,7 @@ impl IndexBuilder {
     /// Get index status (what would be updated)
     pub fn status(&self, languages: Option<&[Language]>) -> Result<UpdatePlan> {
         let state = IndexState::load(&self.index_dir)?;
-        self.compute_update_plan(&state, languages)
+        self.compute_update_plan(&state, languages, Path::new(""))
     }
 }
 
@@ -4921,7 +5002,9 @@ mod tests {
             FileInfo::probe(&file_path, 0xDEAD_BEEF).unwrap(),
         );
 
-        let plan = builder.compute_update_plan(&state, None).unwrap();
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new(""))
+            .unwrap();
         assert_eq!(
             plan.unchanged, 1,
             "matching mtime+size must skip the content-hash comparison"
@@ -4938,7 +5021,9 @@ mod tests {
             .unwrap();
         drop(file);
 
-        let plan = builder.compute_update_plan(&state, None).unwrap();
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new(""))
+            .unwrap();
         assert_eq!(plan.changed, vec![PathBuf::from("lib.py")]);
         assert_eq!(plan.unchanged, 0);
     }
@@ -4966,7 +5051,9 @@ mod tests {
             },
         );
 
-        let plan = builder.compute_update_plan(&state, None).unwrap();
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new(""))
+            .unwrap();
         assert_eq!(plan.unchanged, 1);
         assert!(plan.changed.is_empty());
         assert_eq!(
@@ -5027,13 +5114,15 @@ mod tests {
 
         let started = std::time::Instant::now();
         let plan = builder
-            .compute_update_plan(&mismatched_mtimes, None)
+            .compute_update_plan(&mismatched_mtimes, None, Path::new(""))
             .unwrap();
         let hashed_every_file = started.elapsed();
         assert_eq!(plan.unchanged, FILES);
 
         let started = std::time::Instant::now();
-        let plan = builder.compute_update_plan(&matching_mtimes, None).unwrap();
+        let plan = builder
+            .compute_update_plan(&matching_mtimes, None, Path::new(""))
+            .unwrap();
         let stat_only = started.elapsed();
         assert_eq!(plan.unchanged, FILES);
 
@@ -6003,7 +6092,9 @@ mod tests {
         let builder = test_builder(proj.path(), &index.path().join("unused"));
 
         // In sync to start: nothing added/changed/deleted, everything searchable.
-        let plan = builder.compute_update_plan(&state, None).unwrap();
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new(""))
+            .unwrap();
         assert_eq!(plan.unchanged, files.len());
         assert!(plan.added.is_empty() && plan.changed.is_empty() && plan.deleted.is_empty());
         for f in files {
@@ -6015,7 +6106,9 @@ mod tests {
         std::fs::remove_file(proj.path().join("c.rs")).unwrap();
 
         // (a) the plan detects exactly those deletions; survivors stay unchanged.
-        let plan = builder.compute_update_plan(&state, None).unwrap();
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new(""))
+            .unwrap();
         let mut deleted = plan.deleted.clone();
         deleted.sort();
         assert_eq!(
@@ -6066,7 +6159,9 @@ mod tests {
             "fn b_rs_changed() { let _ = 42; }\n",
         )
         .unwrap();
-        let plan = builder.compute_update_plan(&state, None).unwrap();
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new(""))
+            .unwrap();
         assert!(
             plan.changed.contains(&PathBuf::from("b.rs")),
             "modified file must be detected as changed"
@@ -6221,12 +6316,12 @@ mod tests {
         state.save(src_dir).unwrap(); // save() stamps the current format version
 
         // Complete index, no marker → usable seed source.
-        assert!(seed_source_state(src_dir).is_some());
+        assert!(complete_index_state(src_dir).is_some());
 
         // Interrupted/in-progress build → rejected.
         std::fs::write(src_dir.join(BUILDING_MARKER), "").unwrap();
         assert!(
-            seed_source_state(src_dir).is_none(),
+            complete_index_state(src_dir).is_none(),
             "issue #115: an in-progress (.building) sibling index must not be used as a seed"
         );
         std::fs::remove_file(src_dir.join(BUILDING_MARKER)).unwrap();
@@ -6239,13 +6334,13 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
         raw["index_format_version"] = serde_json::json!(INDEX_FORMAT_VERSION + 1);
         std::fs::write(&state_path, serde_json::to_string(&raw).unwrap()).unwrap();
-        assert!(seed_source_state(src_dir).is_none(), "format mismatch");
+        assert!(complete_index_state(src_dir).is_none(), "format mismatch");
 
         let mut dirty = IndexState::load(src_dir).unwrap();
         dirty.dirty = true;
         // Re-save with dirty set (save() preserves the flag, restamps version/format).
         dirty.save(src_dir).unwrap();
-        assert!(seed_source_state(src_dir).is_none(), "dirty index");
+        assert!(complete_index_state(src_dir).is_none(), "dirty index");
     }
 
     /// Seeded records may only adopt this worktree's mtime/size when the local
@@ -6386,6 +6481,53 @@ mod tests {
     }
 
     #[test]
+    fn scoped_plan_leaves_sibling_changes_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let idx = tempfile::tempdir().unwrap();
+        let builder = test_builder(root, idx.path());
+        let mut state = IndexState::default();
+        for subdir in ["server", "server-other"] {
+            std::fs::create_dir(root.join(subdir)).unwrap();
+            for file in ["edit.rs", "deleted.rs"] {
+                let rel = Path::new(subdir).join(file);
+                let path = root.join(&rel);
+                std::fs::write(&path, "fn old() {}").unwrap();
+                state.files.insert(
+                    rel,
+                    FileInfo::probe(&path, hash_file(&path).unwrap()).unwrap(),
+                );
+            }
+            std::fs::write(root.join(subdir).join("edit.rs"), "fn changed() {}").unwrap();
+            std::fs::remove_file(root.join(subdir).join("deleted.rs")).unwrap();
+            std::fs::write(root.join(subdir).join("added.rs"), "fn new() {}").unwrap();
+        }
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new("server"))
+            .unwrap();
+        assert_eq!(plan.added, [PathBuf::from("server/added.rs")]);
+        assert_eq!(plan.changed, [PathBuf::from("server/edit.rs")]);
+        assert_eq!(plan.deleted, [PathBuf::from("server/deleted.rs")]);
+
+        let plan = builder
+            .compute_update_plan(&state, None, Path::new("server/edit.rs"))
+            .unwrap();
+        assert_eq!(plan.changed, [PathBuf::from("server/edit.rs")]);
+        assert!(plan.added.is_empty() && plan.deleted.is_empty());
+    }
+
+    #[test]
+    fn scoped_walk_respects_ancestor_ignores_and_registered_subtrees() {
+        let (_dir, root) = project_with_gitignored_corpus();
+        let scope = Path::new("corpus/nested");
+        let (ignored, _) = scan_project_files(&root, None, &[], &[], &[], scope);
+        assert!(ignored.is_empty());
+        let (covered, _) =
+            scan_project_files(&root, None, &[], &[], &[PathBuf::from("corpus")], scope);
+        assert_eq!(covered, [PathBuf::from("corpus/nested/n1.md")]);
+    }
+
+    #[test]
     fn test_scan_reaches_subdir_not_yet_indexed() {
         // A directory the walk rules admit is reachable even though no index has
         // ever seen it — a freshly created folder must NOT be treated like an
@@ -6489,10 +6631,17 @@ mod tests {
     fn test_scan_project_files_merges_force_included_dir() {
         let (_dir, root) = project_with_gitignored_corpus();
 
-        let (without, _) = scan_project_files(&root, None, &[], &[], &[]);
+        let (without, _) = scan_project_files(&root, None, &[], &[], &[], Path::new(""));
         assert_eq!(without, vec![PathBuf::from("tracked.md")]);
 
-        let (mut with, _) = scan_project_files(&root, None, &[], &[], &[PathBuf::from("corpus")]);
+        let (mut with, _) = scan_project_files(
+            &root,
+            None,
+            &[],
+            &[],
+            &[PathBuf::from("corpus")],
+            Path::new(""),
+        );
         with.sort();
         assert_eq!(
             with,
@@ -6509,7 +6658,14 @@ mod tests {
         let (_dir, root) = project_with_gitignored_corpus();
         std::fs::write(root.join("corpus/.gitignore"), "nested/\n").unwrap();
 
-        let (mut files, _) = scan_project_files(&root, None, &[], &[], &[PathBuf::from("corpus")]);
+        let (mut files, _) = scan_project_files(
+            &root,
+            None,
+            &[],
+            &[],
+            &[PathBuf::from("corpus")],
+            Path::new(""),
+        );
         files.sort();
         assert_eq!(
             files,
@@ -6526,7 +6682,14 @@ mod tests {
         let (_dir, root) = project_with_gitignored_corpus();
         std::fs::write(root.join(".gitignore"), "").unwrap();
 
-        let (files, _) = scan_project_files(&root, None, &[], &[], &[PathBuf::from("corpus")]);
+        let (files, _) = scan_project_files(
+            &root,
+            None,
+            &[],
+            &[],
+            &[PathBuf::from("corpus")],
+            Path::new(""),
+        );
         let unique: HashSet<_> = files.iter().collect();
         assert_eq!(files.len(), unique.len(), "no duplicate scan entries");
         assert!(files.contains(&PathBuf::from("corpus/d1.md")));

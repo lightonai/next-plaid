@@ -180,6 +180,23 @@ pub struct ParentIndexInfo {
 /// models does not reuse a mismatched index.
 /// Returns the most specific (longest-matching) parent index if found.
 pub fn find_parent_index(search_path: &Path, model: &str) -> Result<Option<ParentIndexInfo>> {
+    let parent = find_cached_parent_index(search_path, model)?;
+    Ok(parent.filter(|p| !crosses_checkout_boundary(search_path, &p.project_path)))
+}
+
+// A checkout (including a linked worktree with a .git file) owns its updates.
+fn crosses_checkout_boundary(search_path: &Path, parent: &Path) -> bool {
+    search_path
+        .ancestors()
+        .take_while(|p| *p != parent)
+        .any(|p| p.join(".git").exists())
+}
+
+/// A cache-only search can still read a previously indexed outer workspace.
+pub fn find_cached_parent_index(
+    search_path: &Path,
+    model: &str,
+) -> Result<Option<ParentIndexInfo>> {
     let data_dir = get_colgrep_data_dir()?;
 
     if !data_dir.exists() {
@@ -290,6 +307,23 @@ pub fn acquire_index_lock(index_dir: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_indexes_stop_at_checkout_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let server = root.join("server");
+        std::fs::create_dir_all(&server).unwrap();
+        assert!(!crosses_checkout_boundary(&server, dir.path()));
+        let marker = root.join(".git");
+        std::fs::create_dir(&marker).unwrap();
+        assert!(crosses_checkout_boundary(&server, dir.path()));
+        assert!(!crosses_checkout_boundary(&server, &root));
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(marker, "gitdir: ../main/.git/worktrees/checkout").unwrap();
+        assert!(crosses_checkout_boundary(&root, dir.path()));
+        assert!(!crosses_checkout_boundary(&server, &root));
+    }
 
     #[test]
     fn test_compute_index_dir_name() {
