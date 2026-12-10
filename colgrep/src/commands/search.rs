@@ -449,6 +449,28 @@ pub(crate) struct PrintOptions<'a> {
 /// Matched units listed per file in the default output.
 const MATCHES_PER_FILE: usize = 3;
 
+/// The results as the output branches consume them: the same list, with `lines`
+/// filled once when the output needs them. `-l` prints file names only, so it is
+/// skipped there.
+pub(crate) fn annotated_for_output(
+    results: &[colgrep::SearchResult],
+    opts: &PrintOptions<'_>,
+) -> Vec<colgrep::SearchResult> {
+    let mut results = results.to_vec();
+    if !opts.files_only {
+        let matcher = line_matcher(
+            opts.query,
+            opts.text_pattern,
+            opts.effective_extended_regexp,
+            opts.fixed_strings,
+            opts.word_regexp,
+            opts.case_sensitive,
+        );
+        annotate(&mut results, &matcher);
+    }
+    results
+}
+
 pub(crate) fn print_results(
     config: &Config,
     results: &[colgrep::SearchResult],
@@ -470,21 +492,7 @@ pub(crate) fn print_results(
         regex_unbounded,
         top_k,
     } = *opts;
-    let mut results: Vec<colgrep::SearchResult> = results.to_vec();
-    // Where each result matched, computed once here so the readers below (verbose
-    // ranges and --json) consume the same list instead of matching again.
-    // `-l` prints file names only, so it needs no lines.
-    if !files_only {
-        let matcher = line_matcher(
-            query,
-            text_pattern,
-            effective_extended_regexp,
-            fixed_strings,
-            word_regexp,
-            case_sensitive,
-        );
-        annotate(&mut results, &matcher);
-    }
+    let results = annotated_for_output(results, opts);
     // Output
     if files_only {
         // -l mode: show only unique filenames
@@ -1975,5 +1983,39 @@ mod tests {
         assert!(literal.contains(r#""lines":[6,7]"#), "{literal}");
         let semantic = serde_json::to_string(&results[1]).unwrap();
         assert!(!semantic.contains("\"lines\""), "{semantic}");
+    }
+
+    fn print_opts(pattern: Option<&str>, files_only: bool) -> PrintOptions<'_> {
+        PrintOptions {
+            query: "compute a checksum of the payload",
+            files_only,
+            json: true,
+            use_relative: false,
+            show_content: false,
+            cli_context_lines: None,
+            context_lines: 3,
+            text_pattern: pattern,
+            effective_extended_regexp: false,
+            fixed_strings: false,
+            word_regexp: false,
+            case_sensitive: false,
+            regex_unbounded: false,
+            top_k: 15,
+        }
+    }
+
+    /// The step `print_results` runs before any output branch: `lines` is filled
+    /// once here for `--json` and the verbose ranges, and skipped for `-l`.
+    #[test]
+    fn output_annotation_fills_lines_unless_files_only() {
+        let mut hit = mk_result("note.md", 10, 12, 1.0);
+        hit.unit.code = "alpha\nNEEDLE here\nomega\n".to_string();
+        let results = vec![hit];
+
+        let annotated = annotated_for_output(&results, &print_opts(Some("NEEDLE"), false));
+        assert_eq!(annotated[0].lines, vec![11]);
+
+        let skipped = annotated_for_output(&results, &print_opts(Some("NEEDLE"), true));
+        assert!(skipped[0].lines.is_empty());
     }
 }
