@@ -1927,4 +1927,53 @@ mod tests {
             PathBuf::from(r"\\server\share\repo\src\main.rs")
         );
     }
+
+    /// The annotation writes absolute lines of the unit's own code: the same
+    /// list the verbose ranges and `--json` then read.
+    #[test]
+    fn match_lines_report_the_leader_body() {
+        let mut hit = mk_result("two.py", 6, 11, 1.5);
+        hit.unit.code =
+            "def checksum(data):\n    total = 0\n    for b in data:\n        total += b\n    return total\n"
+                .to_string();
+        let matcher = line_matcher("checksum", None, false, false, false, false);
+        annotate(std::slice::from_mut(&mut hit), &matcher);
+        assert_eq!(hit.lines, vec![6]);
+    }
+
+    /// A query sharing no literal text with the unit leaves `lines` empty, which
+    /// is what routes the verbose branch to representative lines.
+    #[test]
+    fn semantic_only_hit_has_no_lines() {
+        let mut hit = mk_result("two.py", 6, 8, 1.5);
+        hit.unit.code = "def checksum(data):\n    return sum(data)\n".to_string();
+        let matcher = line_matcher(
+            "how does the rollup proceed",
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        annotate(std::slice::from_mut(&mut hit), &matcher);
+        assert!(hit.lines.is_empty());
+    }
+
+    /// `--json` carries `lines` for a literal hit and omits the key entirely for a
+    /// semantic-only hit, so existing consumers stay byte-identical.
+    #[test]
+    fn json_carries_lines_and_omits_them_when_empty() {
+        let mut hit = mk_result("two.py", 6, 7, 1.5);
+        hit.unit.code = "def checksum(data):\n    return sum(data)\n".to_string();
+        let mut semantic = mk_result("note.md", 1, 2, 1.0);
+        semantic.unit.code = "body text\n".to_string();
+        let matcher = line_matcher("data", None, false, false, false, false);
+        let mut results = vec![hit, semantic];
+        annotate(&mut results, &matcher);
+
+        let literal = serde_json::to_string(&results[0]).unwrap();
+        assert!(literal.contains(r#""lines":[6,7]"#), "{literal}");
+        let semantic = serde_json::to_string(&results[1]).unwrap();
+        assert!(!semantic.contains("\"lines\""), "{semantic}");
+    }
 }

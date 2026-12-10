@@ -256,3 +256,51 @@ pub(crate) fn annotate(results: &mut [colgrep::SearchResult], matcher: &PatternM
         result.lines = matcher.find_matches_in_unit(&result.unit);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(file: &str, line: usize, end_line: usize, code: &str) -> colgrep::CodeUnit {
+        let mut u = colgrep::CodeUnit::new(
+            "u".to_string(),
+            std::path::PathBuf::from(file),
+            line,
+            end_line,
+            colgrep::Language::Markdown,
+            colgrep::UnitType::Document,
+            None,
+        );
+        u.code = code.to_string();
+        u
+    }
+
+    /// `-e` wins over the query when both are present: the annotation must use
+    /// the same matcher the text renderer always used.
+    #[test]
+    fn line_matcher_prefers_the_pattern() {
+        let matcher = line_matcher("query words", Some("NEEDLE"), false, false, false, false);
+        let u = unit("note.md", 10, 12, "NEEDLE here\nquery words\n");
+        assert_eq!(matcher.find_matches_in_unit(&u), vec![10]);
+    }
+
+    /// The compact `-e` path scans the file, so it still reports matches outside
+    /// the leader's code; the unit scan does not.
+    #[test]
+    fn compact_pattern_mode_matches_a_file_scan() {
+        let dir = std::env::temp_dir().join("colgrep_matching_scan_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        std::fs::write(&file, "alpha\nbeta\nNEEDLE here\n").unwrap();
+
+        let matcher = PatternMatcher::new("NEEDLE", false, true, false, false);
+        let file_hits = matcher.find_matches_in_file(&file);
+        assert_eq!(file_hits.len(), 1);
+        assert_eq!(file_hits[0].0, 3);
+
+        let leader = unit("note.md", 1, 1, "alpha");
+        assert!(matcher.find_matches_in_unit(&leader).is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
