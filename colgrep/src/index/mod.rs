@@ -3463,13 +3463,17 @@ impl IndexBuilder {
 }
 
 // Search result
+/// One result per matched file.
+///
+/// `unit.line` is the first line of `unit.code`: the result's unit keeps the range of
+/// the unit it was ranked from. `matches` carries every matched unit of the file with
+/// its own range; the file span is the min/max over `matches`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub unit: CodeUnit,
     pub score: f32,
-    /// The matched units of this file, best first. Results are one per file and
-    /// `unit.line..unit.end_line` spans all of them; these keep each unit's own range and
-    /// name, which the default output lists.
+    /// The matched units of this file, best first, each with its own range and name.
+    /// The file span is the min/max over these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<UnitMatch>,
 }
