@@ -5,230 +5,17 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 
 use colgrep::{
-    acquire_index_lock, bre_to_ere, ensure_model, escape_literal_braces, find_parent_index,
-    get_index_dir_for_project, get_vector_index_path, index_exists, is_text_format,
-    path_contains_ignored_dir, Config, IndexBuilder, IndexState, Searcher, DEFAULT_MODEL,
+    acquire_index_lock, ensure_model, find_parent_index, get_index_dir_for_project,
+    get_vector_index_path, index_exists, is_text_format, path_contains_ignored_dir, Config,
+    IndexBuilder, IndexState, Searcher, DEFAULT_MODEL,
 };
 
 use crate::display::{
     calc_display_ranges, find_representative_lines, group_results_by_file,
     print_highlighted_content, print_highlighted_ranges,
 };
+use crate::matching::{annotate, line_matcher, PatternMatcher};
 use crate::scoring::should_search_from_root;
-
-/// Pre-compiled pattern matcher for efficient repeated matching.
-/// Compiling regex is expensive (~microseconds), so we do it once and reuse.
-///
-/// Backed by `fancy-regex` so lookaround (`(?=...)`, `(?<=...)`) and
-/// backreferences (`\1`) work. Standard patterns still go through the
-/// fast `regex`-crate engine internally; the fancy backtracking NFA only
-/// kicks in for features `regex` cannot handle.
-struct PatternMatcher {
-    kind: PatternKind,
-    case_sensitive: bool,
-}
-
-enum PatternKind {
-    /// Compiled regex (case-insensitivity is baked into the pattern via
-    /// an inline `(?i)` flag — `case_sensitive` is informational here).
-    Regex(fancy_regex::Regex),
-    /// Pre-normalized literal needle. When `case_sensitive` is false this
-    /// has been lowercased and lines are lowercased before `.contains`.
-    Literal(String),
-}
-
-impl PatternMatcher {
-    /// Create a new pattern matcher based on the matching mode.
-    /// - `extended_regexp`: Use ERE (extended regular expressions)
-    /// - `fixed_strings`: Treat pattern as literal (overrides extended_regexp)
-    /// - `word_regexp`: Add word boundaries
-    /// - `case_sensitive`: When false, prefixes `(?i)` so matching is
-    ///   case-insensitive (colgrep's historical default).
-    fn new(
-        pattern: &str,
-        extended_regexp: bool,
-        fixed_strings: bool,
-        word_regexp: bool,
-        case_sensitive: bool,
-    ) -> Self {
-        let effective_use_regex = extended_regexp && !fixed_strings;
-        let case_prefix = if case_sensitive { "" } else { "(?i)" };
-        let literal_needle = || {
-            if case_sensitive {
-                pattern.to_string()
-            } else {
-                pattern.to_lowercase()
-            }
-        };
-
-        if effective_use_regex {
-            let ere_pattern = escape_literal_braces(&bre_to_ere(pattern));
-            let body = if word_regexp {
-                format!(r"\b{}\b", ere_pattern)
-            } else {
-                ere_pattern
-            };
-            let regex_pattern = format!("{}{}", case_prefix, body);
-            match fancy_regex::Regex::new(&regex_pattern) {
-                Ok(re) => PatternMatcher {
-                    kind: PatternKind::Regex(re),
-                    case_sensitive,
-                },
-                Err(_) => PatternMatcher {
-                    kind: PatternKind::Literal(literal_needle()),
-                    case_sensitive,
-                },
-            }
-        } else if word_regexp {
-            let escaped = regex::escape(pattern);
-            let regex_pattern = format!(r"{}\b{}\b", case_prefix, escaped);
-            match fancy_regex::Regex::new(&regex_pattern) {
-                Ok(re) => PatternMatcher {
-                    kind: PatternKind::Regex(re),
-                    case_sensitive,
-                },
-                Err(_) => PatternMatcher {
-                    kind: PatternKind::Literal(literal_needle()),
-                    case_sensitive,
-                },
-            }
-        } else {
-            PatternMatcher {
-                kind: PatternKind::Literal(literal_needle()),
-                case_sensitive,
-            }
-        }
-    }
-
-    /// Test whether a single line matches.
-    fn line_matches(&self, line: &str) -> bool {
-        match &self.kind {
-            // `is_match` is `Result<bool>` under fancy-regex (the backtracking
-            // engine can fail with `backtrack_limit_exceeded` on adversarial
-            // patterns). Treat any such failure as "no match" so a single
-            // pathological line cannot abort the whole scan.
-            PatternKind::Regex(re) => re.is_match(line).unwrap_or(false),
-            PatternKind::Literal(needle) => {
-                if self.case_sensitive {
-                    line.contains(needle.as_str())
-                } else {
-                    line.to_lowercase().contains(needle)
-                }
-            }
-        }
-    }
-
-    /// Find matching line numbers within a code unit's content.
-    /// Returns 1-indexed line numbers where matches were found.
-    fn find_matches_in_unit(&self, unit: &colgrep::CodeUnit) -> Vec<usize> {
-        let matches: Vec<usize> = unit
-            .code
-            .lines()
-            .enumerate()
-            .filter_map(|(i, line)| {
-                if self.line_matches(line) {
-                    Some(unit.line + i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if matches.is_empty() {
-            if let PatternKind::Regex(_) = &self.kind {
-                return self.literal_fallback(unit);
-            }
-        }
-        matches
-    }
-
-    /// Literal fallback for when regex mode produces no matches.
-    fn literal_fallback(&self, unit: &colgrep::CodeUnit) -> Vec<usize> {
-        let pattern_str = match &self.kind {
-            PatternKind::Regex(re) => re.as_str().to_string(),
-            PatternKind::Literal(p) => p.clone(),
-        };
-        let needle = if self.case_sensitive {
-            pattern_str
-        } else {
-            pattern_str.to_lowercase()
-        };
-
-        unit.code
-            .lines()
-            .enumerate()
-            .filter_map(|(i, line)| {
-                let haystack = if self.case_sensitive {
-                    line.to_string()
-                } else {
-                    line.to_lowercase()
-                };
-                if haystack.contains(&needle) {
-                    Some(unit.line + i)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Scan a file from disk for matching lines. Used by compact regex mode
-    /// so we don't miss matches in chunks that were merged into a leader
-    /// by `collapse_by_file` (the leader's `unit.code` only carries one
-    /// chunk's text). Returns 1-indexed `(line_number, line_content)`
-    /// pairs in source order.
-    fn find_matches_in_file(&self, file: &Path) -> Vec<(usize, String)> {
-        let content = match std::fs::read_to_string(file) {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-
-        let matches: Vec<(usize, String)> = content
-            .lines()
-            .enumerate()
-            .filter_map(|(i, line)| {
-                if self.line_matches(line) {
-                    Some((i + 1, line.to_string()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if !matches.is_empty() {
-            return matches;
-        }
-
-        // Literal fallback when the regex (often regex metacharacters
-        // a user meant literally) finds nothing.
-        if let PatternKind::Regex(re) = &self.kind {
-            let needle_raw = re.as_str();
-            let needle = if self.case_sensitive {
-                needle_raw.to_string()
-            } else {
-                needle_raw.to_lowercase()
-            };
-            return content
-                .lines()
-                .enumerate()
-                .filter_map(|(i, line)| {
-                    let haystack = if self.case_sensitive {
-                        line.to_string()
-                    } else {
-                        line.to_lowercase()
-                    };
-                    if haystack.contains(&needle) {
-                        Some((i + 1, line.to_string()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-        }
-
-        matches
-    }
-}
 
 /// Strip regex special characters from a pattern for use in semantic queries.
 ///
@@ -662,6 +449,28 @@ pub(crate) struct PrintOptions<'a> {
 /// Matched units listed per file in the default output.
 const MATCHES_PER_FILE: usize = 3;
 
+/// The results as the output branches consume them: the same list, with `lines`
+/// filled once when the output needs them. `-l` prints file names only, so it is
+/// skipped there.
+pub(crate) fn annotated_for_output(
+    results: &[colgrep::SearchResult],
+    opts: &PrintOptions<'_>,
+) -> Vec<colgrep::SearchResult> {
+    let mut results = results.to_vec();
+    if !opts.files_only {
+        let matcher = line_matcher(
+            opts.query,
+            opts.text_pattern,
+            opts.effective_extended_regexp,
+            opts.fixed_strings,
+            opts.word_regexp,
+            opts.case_sensitive,
+        );
+        annotate(&mut results, &matcher);
+    }
+    results
+}
+
 pub(crate) fn print_results(
     config: &Config,
     results: &[colgrep::SearchResult],
@@ -683,7 +492,7 @@ pub(crate) fn print_results(
         regex_unbounded,
         top_k,
     } = *opts;
-    let results: Vec<colgrep::SearchResult> = results.to_vec();
+    let results = annotated_for_output(results, opts);
     // Output
     if files_only {
         // -l mode: show only unique filenames
@@ -793,21 +602,6 @@ pub(crate) fn print_results(
         } else {
             // Verbose mode: full content grouped by file with syntax highlighting
 
-            // Pre-compile pattern matchers ONCE before the display loop.
-            // This avoids expensive regex compilation on every result.
-            let text_pattern_matcher = text_pattern.map(|p| {
-                PatternMatcher::new(
-                    p,
-                    effective_extended_regexp,
-                    fixed_strings,
-                    word_regexp,
-                    case_sensitive,
-                )
-            });
-
-            // For query matching (when no -e pattern), use literal matching
-            let query_matcher = PatternMatcher::new(query, false, true, false, case_sensitive);
-
             // Separate results into code files and documents/config files
             let (code_results, doc_results): (Vec<_>, Vec<_>) = results
                 .iter()
@@ -837,13 +631,13 @@ pub(crate) fn print_results(
                                 context_lines
                             };
 
-                            if has_text_pattern {
-                                let file_matches = text_pattern_matcher
-                                    .as_ref()
-                                    .unwrap()
-                                    .find_matches_in_unit(&result.unit);
+                            // The matcher already ran on this unit's code: `lines` is
+                            // empty only for a semantic hit with no literal match, which
+                            // falls back to representative lines below. `-e` keeps printing
+                            // the ranges it computed, even when they are empty.
+                            if has_text_pattern || !result.lines.is_empty() {
                                 let ranges = calc_display_ranges(
-                                    &file_matches,
+                                    &result.lines,
                                     result.unit.line,
                                     end,
                                     half_context,
@@ -858,11 +652,15 @@ pub(crate) fn print_results(
                                     line_num_width,
                                 );
                             } else {
-                                let query_matches =
-                                    query_matcher.find_matches_in_unit(&result.unit);
-                                if !query_matches.is_empty() {
+                                // No literal match - find most representative line(s) based on token overlap
+                                let representative_lines = find_representative_lines(
+                                    &result.unit.code,
+                                    result.unit.line,
+                                    query,
+                                );
+                                if !representative_lines.is_empty() {
                                     let ranges = calc_display_ranges(
-                                        &query_matches,
+                                        &representative_lines,
                                         result.unit.line,
                                         end,
                                         half_context,
@@ -877,41 +675,17 @@ pub(crate) fn print_results(
                                         line_num_width,
                                     );
                                 } else {
-                                    // No exact match - find most representative line(s) based on token overlap
-                                    let representative_lines = find_representative_lines(
-                                        &result.unit.code,
-                                        result.unit.line,
-                                        query,
-                                    );
-                                    if !representative_lines.is_empty() {
-                                        let ranges = calc_display_ranges(
-                                            &representative_lines,
-                                            result.unit.line,
-                                            end,
-                                            half_context,
-                                            max_lines,
-                                            true,
-                                        );
-                                        print_highlighted_ranges(
+                                    // Final fallback: show from beginning
+                                    let start = result.unit.line.saturating_sub(1);
+                                    if start < lines.len() {
+                                        print_highlighted_content(
                                             file_to_read,
                                             &lines,
-                                            &ranges,
+                                            start,
+                                            max_lines,
                                             end,
                                             line_num_width,
                                         );
-                                    } else {
-                                        // Final fallback: show from beginning
-                                        let start = result.unit.line.saturating_sub(1);
-                                        if start < lines.len() {
-                                            print_highlighted_content(
-                                                file_to_read,
-                                                &lines,
-                                                start,
-                                                max_lines,
-                                                end,
-                                                line_num_width,
-                                            );
-                                        }
                                     }
                                 }
                             }
@@ -933,13 +707,13 @@ pub(crate) fn print_results(
                             let end = result.unit.end_line.min(lines.len());
                             let max_lines = if show_content { 250 } else { context_lines };
 
-                            if has_text_pattern {
-                                let file_matches = text_pattern_matcher
-                                    .as_ref()
-                                    .unwrap()
-                                    .find_matches_in_unit(&result.unit);
+                            // The matcher already ran on this unit's code: `lines` is
+                            // empty only for a semantic hit with no literal match, which
+                            // falls back to representative lines below. `-e` keeps printing
+                            // the ranges it computed, even when they are empty.
+                            if has_text_pattern || !result.lines.is_empty() {
                                 let ranges = calc_display_ranges(
-                                    &file_matches,
+                                    &result.lines,
                                     result.unit.line,
                                     end,
                                     half_context,
@@ -954,11 +728,15 @@ pub(crate) fn print_results(
                                     line_num_width,
                                 );
                             } else {
-                                let query_matches =
-                                    query_matcher.find_matches_in_unit(&result.unit);
-                                if !query_matches.is_empty() {
+                                // No literal match - find most representative line(s) based on token overlap
+                                let representative_lines = find_representative_lines(
+                                    &result.unit.code,
+                                    result.unit.line,
+                                    query,
+                                );
+                                if !representative_lines.is_empty() {
                                     let ranges = calc_display_ranges(
-                                        &query_matches,
+                                        &representative_lines,
                                         result.unit.line,
                                         end,
                                         half_context,
@@ -973,41 +751,17 @@ pub(crate) fn print_results(
                                         line_num_width,
                                     );
                                 } else {
-                                    // No exact match - find most representative line(s) based on token overlap
-                                    let representative_lines = find_representative_lines(
-                                        &result.unit.code,
-                                        result.unit.line,
-                                        query,
-                                    );
-                                    if !representative_lines.is_empty() {
-                                        let ranges = calc_display_ranges(
-                                            &representative_lines,
-                                            result.unit.line,
-                                            end,
-                                            half_context,
-                                            max_lines,
-                                            true,
-                                        );
-                                        print_highlighted_ranges(
+                                    // Final fallback: show from beginning
+                                    let start = result.unit.line.saturating_sub(1);
+                                    if start < lines.len() {
+                                        print_highlighted_content(
                                             file_to_read,
                                             &lines,
-                                            &ranges,
+                                            start,
+                                            max_lines,
                                             end,
                                             line_num_width,
                                         );
-                                    } else {
-                                        // Final fallback: show from beginning
-                                        let start = result.unit.line.saturating_sub(1);
-                                        if start < lines.len() {
-                                            print_highlighted_content(
-                                                file_to_read,
-                                                &lines,
-                                                start,
-                                                max_lines,
-                                                end,
-                                                line_num_width,
-                                            );
-                                        }
                                     }
                                 }
                             }
@@ -1771,44 +1525,14 @@ pub(crate) fn run_query(
             vec![]
         };
 
-        // 3. Merge results: one entry per file, span covers every matched
-        //    unit, score is the max across both calls.
+        // 3. Merge results: one entry per file, score is the max across both
+        //    calls. The higher-score unit keeps its own range together with
+        //    its code, and `matches` merges both calls' matched units.
         //
         // The previous `(file, line)` dedup was buggy: both
         // `search_hybrid_with_embedding` calls run `collapse_by_file`
-        // internally, which sets `unit.line = min(line_i)` *across that
-        // call's candidate pool*. Two pools → two different mins for the
-        // same file → same file occupied two top-K slots.
-        use std::collections::hash_map::Entry;
-        let mut merged: HashMap<PathBuf, colgrep::SearchResult> = HashMap::new();
-        for result in semantic_results.into_iter().chain(hybrid_results) {
-            let key = result.unit.file.clone();
-            match merged.entry(key) {
-                Entry::Occupied(mut e) => {
-                    let existing = e.get_mut();
-                    let new_start = existing.unit.line.min(result.unit.line);
-                    let new_end = existing.unit.end_line.max(result.unit.end_line);
-                    let mut merged_result = if result.score > existing.score {
-                        result.clone()
-                    } else {
-                        existing.clone()
-                    };
-                    let other = if result.score > existing.score {
-                        existing.clone()
-                    } else {
-                        result
-                    };
-                    merged_result.absorb_matches(&other);
-                    merged_result.unit.line = new_start;
-                    merged_result.unit.end_line = new_end;
-                    *existing = merged_result;
-                }
-                Entry::Vacant(e) => {
-                    e.insert(result);
-                }
-            }
-        }
-        merged.into_values().collect::<Vec<_>>()
+        // internally, so the same file could occupy two top-K slots.
+        merge_pool_results(semantic_results, hybrid_results)
     };
 
     // Note: When -e is used, results are already filtered to units containing the pattern
@@ -1833,6 +1557,43 @@ pub(crate) fn run_query(
         .collect();
 
     Ok(results)
+}
+
+/// Merge the semantic and hybrid pools into one result per file.
+///
+/// The higher-scoring unit becomes the result's `unit` and keeps its own
+/// range together with its code; `matches` carries every matched unit from
+/// both pools with its own range.
+fn merge_pool_results(
+    semantic_results: Vec<colgrep::SearchResult>,
+    hybrid_results: Vec<colgrep::SearchResult>,
+) -> Vec<colgrep::SearchResult> {
+    use std::collections::hash_map::Entry;
+    let mut merged: HashMap<PathBuf, colgrep::SearchResult> = HashMap::new();
+    for result in semantic_results.into_iter().chain(hybrid_results) {
+        let key = result.unit.file.clone();
+        match merged.entry(key) {
+            Entry::Occupied(mut e) => {
+                let existing = e.get_mut();
+                let mut merged_result = if result.score > existing.score {
+                    result.clone()
+                } else {
+                    existing.clone()
+                };
+                let other = if result.score > existing.score {
+                    existing.clone()
+                } else {
+                    result
+                };
+                merged_result.absorb_matches(&other);
+                *existing = merged_result;
+            }
+            Entry::Vacant(e) => {
+                e.insert(result);
+            }
+        }
+    }
+    merged.into_values().collect()
 }
 
 #[cfg(test)]
@@ -1884,6 +1645,37 @@ mod tests {
             None,
         );
         colgrep::SearchResult::new(unit, score)
+    }
+
+    /// Merging the semantic and hybrid pools must keep the higher-score unit's
+    /// own range (and code) instead of widening it to the union; the file span
+    /// is carried by `matches`.
+    #[test]
+    fn pool_merge_keeps_the_higher_score_unit_range() {
+        let mut low = mk_result("two.py", 1, 3, 1.0);
+        low.unit.name = "parse_header".to_string();
+        low.unit.code = "def parse_header(raw):\n    ...\n".to_string();
+        let mut high = mk_result("two.py", 6, 11, 1.5);
+        high.unit.name = "checksum".to_string();
+        high.unit.code = "def checksum(data):\n    ...\n".to_string();
+
+        let merged = merge_pool_results(vec![low], vec![high]);
+        assert_eq!(merged.len(), 1);
+        let result = &merged[0];
+        assert_eq!(
+            (result.unit.line, result.unit.end_line),
+            (6, 11),
+            "the merged unit must be the higher-score unit, range included"
+        );
+        assert_eq!(result.unit.name, "checksum");
+
+        let spans: Vec<_> = result
+            .matches
+            .iter()
+            .map(|m| (m.line, m.end_line))
+            .collect();
+        assert!(spans.contains(&(6, 11)), "matches: {spans:?}");
+        assert!(spans.contains(&(1, 3)), "matches: {spans:?}");
     }
 
     /// The deterministic comparator must order purely by (score desc, file,
@@ -2142,5 +1934,88 @@ mod tests {
             normalize_windows_path(&raw_path),
             PathBuf::from(r"\\server\share\repo\src\main.rs")
         );
+    }
+
+    /// The annotation writes absolute lines of the unit's own code: the same
+    /// list the verbose ranges and `--json` then read.
+    #[test]
+    fn match_lines_report_the_leader_body() {
+        let mut hit = mk_result("two.py", 6, 11, 1.5);
+        hit.unit.code =
+            "def checksum(data):\n    total = 0\n    for b in data:\n        total += b\n    return total\n"
+                .to_string();
+        let matcher = line_matcher("checksum", None, false, false, false, false);
+        annotate(std::slice::from_mut(&mut hit), &matcher);
+        assert_eq!(hit.lines, vec![6]);
+    }
+
+    /// A query sharing no literal text with the unit leaves `lines` empty, which
+    /// is what routes the verbose branch to representative lines.
+    #[test]
+    fn semantic_only_hit_has_no_lines() {
+        let mut hit = mk_result("two.py", 6, 8, 1.5);
+        hit.unit.code = "def checksum(data):\n    return sum(data)\n".to_string();
+        let matcher = line_matcher(
+            "how does the rollup proceed",
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        annotate(std::slice::from_mut(&mut hit), &matcher);
+        assert!(hit.lines.is_empty());
+    }
+
+    /// `--json` carries `lines` for a literal hit and omits the key entirely for a
+    /// semantic-only hit, so existing consumers stay byte-identical.
+    #[test]
+    fn json_carries_lines_and_omits_them_when_empty() {
+        let mut hit = mk_result("two.py", 6, 7, 1.5);
+        hit.unit.code = "def checksum(data):\n    return sum(data)\n".to_string();
+        let mut semantic = mk_result("note.md", 1, 2, 1.0);
+        semantic.unit.code = "body text\n".to_string();
+        let matcher = line_matcher("data", None, false, false, false, false);
+        let mut results = vec![hit, semantic];
+        annotate(&mut results, &matcher);
+
+        let literal = serde_json::to_string(&results[0]).unwrap();
+        assert!(literal.contains(r#""lines":[6,7]"#), "{literal}");
+        let semantic = serde_json::to_string(&results[1]).unwrap();
+        assert!(!semantic.contains("\"lines\""), "{semantic}");
+    }
+
+    fn print_opts(pattern: Option<&str>, files_only: bool) -> PrintOptions<'_> {
+        PrintOptions {
+            query: "compute a checksum of the payload",
+            files_only,
+            json: true,
+            use_relative: false,
+            show_content: false,
+            cli_context_lines: None,
+            context_lines: 3,
+            text_pattern: pattern,
+            effective_extended_regexp: false,
+            fixed_strings: false,
+            word_regexp: false,
+            case_sensitive: false,
+            regex_unbounded: false,
+            top_k: 15,
+        }
+    }
+
+    /// The step `print_results` runs before any output branch: `lines` is filled
+    /// once here for `--json` and the verbose ranges, and skipped for `-l`.
+    #[test]
+    fn output_annotation_fills_lines_unless_files_only() {
+        let mut hit = mk_result("note.md", 10, 12, 1.0);
+        hit.unit.code = "alpha\nNEEDLE here\nomega\n".to_string();
+        let results = vec![hit];
+
+        let annotated = annotated_for_output(&results, &print_opts(Some("NEEDLE"), false));
+        assert_eq!(annotated[0].lines, vec![11]);
+
+        let skipped = annotated_for_output(&results, &print_opts(Some("NEEDLE"), true));
+        assert!(skipped[0].lines.is_empty());
     }
 }
