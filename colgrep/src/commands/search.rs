@@ -14,7 +14,7 @@ use crate::display::{
     calc_display_ranges, find_representative_lines, group_results_by_file,
     print_highlighted_content, print_highlighted_ranges,
 };
-use crate::matching::PatternMatcher;
+use crate::matching::{annotate, line_matcher, PatternMatcher};
 use crate::scoring::should_search_from_root;
 
 /// Strip regex special characters from a pattern for use in semantic queries.
@@ -470,7 +470,21 @@ pub(crate) fn print_results(
         regex_unbounded,
         top_k,
     } = *opts;
-    let results: Vec<colgrep::SearchResult> = results.to_vec();
+    let mut results: Vec<colgrep::SearchResult> = results.to_vec();
+    // Where each result matched, computed once here so the readers below (verbose
+    // ranges and --json) consume the same list instead of matching again.
+    // `-l` prints file names only, so it needs no lines.
+    if !files_only {
+        let matcher = line_matcher(
+            query,
+            text_pattern,
+            effective_extended_regexp,
+            fixed_strings,
+            word_regexp,
+            case_sensitive,
+        );
+        annotate(&mut results, &matcher);
+    }
     // Output
     if files_only {
         // -l mode: show only unique filenames
@@ -580,21 +594,6 @@ pub(crate) fn print_results(
         } else {
             // Verbose mode: full content grouped by file with syntax highlighting
 
-            // Pre-compile pattern matchers ONCE before the display loop.
-            // This avoids expensive regex compilation on every result.
-            let text_pattern_matcher = text_pattern.map(|p| {
-                PatternMatcher::new(
-                    p,
-                    effective_extended_regexp,
-                    fixed_strings,
-                    word_regexp,
-                    case_sensitive,
-                )
-            });
-
-            // For query matching (when no -e pattern), use literal matching
-            let query_matcher = PatternMatcher::new(query, false, true, false, case_sensitive);
-
             // Separate results into code files and documents/config files
             let (code_results, doc_results): (Vec<_>, Vec<_>) = results
                 .iter()
@@ -624,13 +623,13 @@ pub(crate) fn print_results(
                                 context_lines
                             };
 
-                            if has_text_pattern {
-                                let file_matches = text_pattern_matcher
-                                    .as_ref()
-                                    .unwrap()
-                                    .find_matches_in_unit(&result.unit);
+                            // The matcher already ran on this unit's code: `lines` is
+                            // empty only for a semantic hit with no literal match, which
+                            // falls back to representative lines below. `-e` keeps printing
+                            // the ranges it computed, even when they are empty.
+                            if has_text_pattern || !result.lines.is_empty() {
                                 let ranges = calc_display_ranges(
-                                    &file_matches,
+                                    &result.lines,
                                     result.unit.line,
                                     end,
                                     half_context,
@@ -645,11 +644,15 @@ pub(crate) fn print_results(
                                     line_num_width,
                                 );
                             } else {
-                                let query_matches =
-                                    query_matcher.find_matches_in_unit(&result.unit);
-                                if !query_matches.is_empty() {
+                                // No literal match - find most representative line(s) based on token overlap
+                                let representative_lines = find_representative_lines(
+                                    &result.unit.code,
+                                    result.unit.line,
+                                    query,
+                                );
+                                if !representative_lines.is_empty() {
                                     let ranges = calc_display_ranges(
-                                        &query_matches,
+                                        &representative_lines,
                                         result.unit.line,
                                         end,
                                         half_context,
@@ -664,41 +667,17 @@ pub(crate) fn print_results(
                                         line_num_width,
                                     );
                                 } else {
-                                    // No exact match - find most representative line(s) based on token overlap
-                                    let representative_lines = find_representative_lines(
-                                        &result.unit.code,
-                                        result.unit.line,
-                                        query,
-                                    );
-                                    if !representative_lines.is_empty() {
-                                        let ranges = calc_display_ranges(
-                                            &representative_lines,
-                                            result.unit.line,
-                                            end,
-                                            half_context,
-                                            max_lines,
-                                            true,
-                                        );
-                                        print_highlighted_ranges(
+                                    // Final fallback: show from beginning
+                                    let start = result.unit.line.saturating_sub(1);
+                                    if start < lines.len() {
+                                        print_highlighted_content(
                                             file_to_read,
                                             &lines,
-                                            &ranges,
+                                            start,
+                                            max_lines,
                                             end,
                                             line_num_width,
                                         );
-                                    } else {
-                                        // Final fallback: show from beginning
-                                        let start = result.unit.line.saturating_sub(1);
-                                        if start < lines.len() {
-                                            print_highlighted_content(
-                                                file_to_read,
-                                                &lines,
-                                                start,
-                                                max_lines,
-                                                end,
-                                                line_num_width,
-                                            );
-                                        }
                                     }
                                 }
                             }
@@ -720,13 +699,13 @@ pub(crate) fn print_results(
                             let end = result.unit.end_line.min(lines.len());
                             let max_lines = if show_content { 250 } else { context_lines };
 
-                            if has_text_pattern {
-                                let file_matches = text_pattern_matcher
-                                    .as_ref()
-                                    .unwrap()
-                                    .find_matches_in_unit(&result.unit);
+                            // The matcher already ran on this unit's code: `lines` is
+                            // empty only for a semantic hit with no literal match, which
+                            // falls back to representative lines below. `-e` keeps printing
+                            // the ranges it computed, even when they are empty.
+                            if has_text_pattern || !result.lines.is_empty() {
                                 let ranges = calc_display_ranges(
-                                    &file_matches,
+                                    &result.lines,
                                     result.unit.line,
                                     end,
                                     half_context,
@@ -741,11 +720,15 @@ pub(crate) fn print_results(
                                     line_num_width,
                                 );
                             } else {
-                                let query_matches =
-                                    query_matcher.find_matches_in_unit(&result.unit);
-                                if !query_matches.is_empty() {
+                                // No literal match - find most representative line(s) based on token overlap
+                                let representative_lines = find_representative_lines(
+                                    &result.unit.code,
+                                    result.unit.line,
+                                    query,
+                                );
+                                if !representative_lines.is_empty() {
                                     let ranges = calc_display_ranges(
-                                        &query_matches,
+                                        &representative_lines,
                                         result.unit.line,
                                         end,
                                         half_context,
@@ -760,41 +743,17 @@ pub(crate) fn print_results(
                                         line_num_width,
                                     );
                                 } else {
-                                    // No exact match - find most representative line(s) based on token overlap
-                                    let representative_lines = find_representative_lines(
-                                        &result.unit.code,
-                                        result.unit.line,
-                                        query,
-                                    );
-                                    if !representative_lines.is_empty() {
-                                        let ranges = calc_display_ranges(
-                                            &representative_lines,
-                                            result.unit.line,
-                                            end,
-                                            half_context,
-                                            max_lines,
-                                            true,
-                                        );
-                                        print_highlighted_ranges(
+                                    // Final fallback: show from beginning
+                                    let start = result.unit.line.saturating_sub(1);
+                                    if start < lines.len() {
+                                        print_highlighted_content(
                                             file_to_read,
                                             &lines,
-                                            &ranges,
+                                            start,
+                                            max_lines,
                                             end,
                                             line_num_width,
                                         );
-                                    } else {
-                                        // Final fallback: show from beginning
-                                        let start = result.unit.line.saturating_sub(1);
-                                        if start < lines.len() {
-                                            print_highlighted_content(
-                                                file_to_read,
-                                                &lines,
-                                                start,
-                                                max_lines,
-                                                end,
-                                                line_num_width,
-                                            );
-                                        }
                                     }
                                 }
                             }
