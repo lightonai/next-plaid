@@ -3476,6 +3476,13 @@ pub struct SearchResult {
     /// The file span is the min/max over these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<UnitMatch>,
+    /// The absolute, 1-based file lines of `unit.code` that match the query or `-e`
+    /// pattern, sorted and inside the unit (`unit.line..=unit.end_line`). Empty when
+    /// `unit.code` has no literal match, so a purely semantic hit carries no lines.
+    /// Search output, not index data: it is filled after the cut and never persisted
+    /// with the unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<usize>,
 }
 
 impl SearchResult {
@@ -3484,6 +3491,7 @@ impl SearchResult {
             unit,
             score,
             matches: Vec::new(),
+            lines: Vec::new(),
         }
     }
 
