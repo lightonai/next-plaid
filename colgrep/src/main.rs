@@ -2,6 +2,7 @@ mod cli;
 mod color;
 mod commands;
 mod display;
+mod matching;
 mod scoring;
 
 use std::path::PathBuf;
