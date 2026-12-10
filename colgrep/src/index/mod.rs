@@ -6543,6 +6543,125 @@ mod tests {
             &[]
         ));
     }
+
+    fn mk_match_result(
+        file: &str,
+        name: &str,
+        line: usize,
+        end_line: usize,
+        score: f32,
+        code: &str,
+    ) -> SearchResult {
+        let mut unit = CodeUnit::new(
+            name.to_string(),
+            std::path::PathBuf::from(file),
+            line,
+            end_line,
+            Language::Rust,
+            crate::UnitType::Function,
+            None,
+        );
+        unit.code = code.to_string();
+        SearchResult::new(unit, score)
+    }
+
+    /// Collapsing keeps the leader's own range: `unit.line` stays the first
+    /// line of the leader's `code`, not the minimum line over the file.
+    #[test]
+    fn collapse_keeps_the_leader_range() {
+        let lower = mk_match_result(
+            "two.py",
+            "parse_header",
+            1,
+            3,
+            1.0,
+            "def parse_header(raw):\n    return raw\n",
+        );
+        let leader = mk_match_result(
+            "two.py",
+            "checksum",
+            6,
+            11,
+            1.5,
+            "def checksum(data):\n    return sum(data)\n",
+        );
+
+        let collapsed = collapse_by_file(vec![leader.clone(), lower], 10);
+        assert_eq!(collapsed.len(), 1);
+        let result = &collapsed[0];
+        assert_eq!(
+            (result.unit.line, result.unit.end_line),
+            (6, 11),
+            "the leader keeps its own range"
+        );
+        assert_eq!(result.unit.name, "checksum");
+        assert_eq!(result.unit.code, leader.unit.code);
+
+        let spans: Vec<_> = result
+            .matches
+            .iter()
+            .map(|m| (m.line, m.end_line))
+            .collect();
+        assert!(spans.contains(&(6, 11)), "matches: {spans:?}");
+        assert!(spans.contains(&(1, 3)), "matches: {spans:?}");
+    }
+
+    /// The file span stays derivable after collapse: min/max over `matches`
+    /// equals the envelope the widened `unit` used to carry.
+    #[test]
+    fn collapse_matches_span_the_file() {
+        let lower = mk_match_result("two.py", "parse_header", 1, 3, 1.0, "");
+        let leader = mk_match_result("two.py", "checksum", 6, 11, 1.5, "");
+
+        let collapsed = collapse_by_file(vec![leader, lower], 10);
+        assert_eq!(collapsed.len(), 1);
+        let start = collapsed[0].matches.iter().map(|m| m.line).min().unwrap();
+        let end = collapsed[0]
+            .matches
+            .iter()
+            .map(|m| m.end_line)
+            .max()
+            .unwrap();
+        assert_eq!((start, end), (1, 11));
+    }
+
+    /// A real Python file: the hit for `checksum` reports its own range, not
+    /// the file's first function. The parser supplies the units and
+    /// `collapse_by_file` is the search path's last mutation point, so this
+    /// exercises the same seam without needing a model.
+    #[test]
+    fn search_reports_the_matched_function_range() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("two.py");
+        let source = "def parse_header(raw):\n    key, value = raw.split(\":\", 1)\n    return key.strip(), value.strip()\n\n\ndef checksum(data):\n    \"\"\"Sum bytes modulo 256.\"\"\"\n    total = 0\n    for byte in data:\n        total = (total + byte) & 0xFF\n    return total\n";
+        std::fs::write(&file, source).unwrap();
+
+        let units = extract_units(&file, source, Language::Python);
+        let header = units.iter().find(|u| u.name == "parse_header").unwrap();
+        assert_eq!((header.line, header.end_line), (1, 3));
+        let checksum = units.iter().find(|u| u.name == "checksum").unwrap();
+        assert_eq!((checksum.line, checksum.end_line), (6, 11));
+
+        let mut results: Vec<SearchResult> = units
+            .iter()
+            .filter(|u| u.name == "checksum" || u.name == "parse_header")
+            .map(|u| {
+                let score = if u.name == "checksum" { 1.5 } else { 1.0 };
+                SearchResult::new(u.clone(), score)
+            })
+            .collect();
+        // The search path sorts by score descending before collapsing.
+        results.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let collapsed = collapse_by_file(results, 10);
+        assert_eq!(collapsed.len(), 1);
+        let hit = &collapsed[0];
+        assert_eq!(hit.unit.name, "checksum");
+        assert_eq!(
+            (hit.unit.line, hit.unit.end_line),
+            (6, 11),
+            "the hit must report the matched function's range"
+        );
+    }
 }
 
 #[cfg(test)]

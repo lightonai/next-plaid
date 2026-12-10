@@ -1778,32 +1778,7 @@ pub(crate) fn run_query(
         // The previous `(file, line)` dedup was buggy: both
         // `search_hybrid_with_embedding` calls run `collapse_by_file`
         // internally, so the same file could occupy two top-K slots.
-        use std::collections::hash_map::Entry;
-        let mut merged: HashMap<PathBuf, colgrep::SearchResult> = HashMap::new();
-        for result in semantic_results.into_iter().chain(hybrid_results) {
-            let key = result.unit.file.clone();
-            match merged.entry(key) {
-                Entry::Occupied(mut e) => {
-                    let existing = e.get_mut();
-                    let mut merged_result = if result.score > existing.score {
-                        result.clone()
-                    } else {
-                        existing.clone()
-                    };
-                    let other = if result.score > existing.score {
-                        existing.clone()
-                    } else {
-                        result
-                    };
-                    merged_result.absorb_matches(&other);
-                    *existing = merged_result;
-                }
-                Entry::Vacant(e) => {
-                    e.insert(result);
-                }
-            }
-        }
-        merged.into_values().collect::<Vec<_>>()
+        merge_pool_results(semantic_results, hybrid_results)
     };
 
     // Note: When -e is used, results are already filtered to units containing the pattern
@@ -1828,6 +1803,43 @@ pub(crate) fn run_query(
         .collect();
 
     Ok(results)
+}
+
+/// Merge the semantic and hybrid pools into one result per file.
+///
+/// The higher-scoring unit becomes the result's `unit` and keeps its own
+/// range together with its code; `matches` carries every matched unit from
+/// both pools with its own range.
+fn merge_pool_results(
+    semantic_results: Vec<colgrep::SearchResult>,
+    hybrid_results: Vec<colgrep::SearchResult>,
+) -> Vec<colgrep::SearchResult> {
+    use std::collections::hash_map::Entry;
+    let mut merged: HashMap<PathBuf, colgrep::SearchResult> = HashMap::new();
+    for result in semantic_results.into_iter().chain(hybrid_results) {
+        let key = result.unit.file.clone();
+        match merged.entry(key) {
+            Entry::Occupied(mut e) => {
+                let existing = e.get_mut();
+                let mut merged_result = if result.score > existing.score {
+                    result.clone()
+                } else {
+                    existing.clone()
+                };
+                let other = if result.score > existing.score {
+                    existing.clone()
+                } else {
+                    result
+                };
+                merged_result.absorb_matches(&other);
+                *existing = merged_result;
+            }
+            Entry::Vacant(e) => {
+                e.insert(result);
+            }
+        }
+    }
+    merged.into_values().collect()
 }
 
 #[cfg(test)]
@@ -1879,6 +1891,37 @@ mod tests {
             None,
         );
         colgrep::SearchResult::new(unit, score)
+    }
+
+    /// Merging the semantic and hybrid pools must keep the higher-score unit's
+    /// own range (and code) instead of widening it to the union; the file span
+    /// is carried by `matches`.
+    #[test]
+    fn pool_merge_keeps_the_higher_score_unit_range() {
+        let mut low = mk_result("two.py", 1, 3, 1.0);
+        low.unit.name = "parse_header".to_string();
+        low.unit.code = "def parse_header(raw):\n    ...\n".to_string();
+        let mut high = mk_result("two.py", 6, 11, 1.5);
+        high.unit.name = "checksum".to_string();
+        high.unit.code = "def checksum(data):\n    ...\n".to_string();
+
+        let merged = merge_pool_results(vec![low], vec![high]);
+        assert_eq!(merged.len(), 1);
+        let result = &merged[0];
+        assert_eq!(
+            (result.unit.line, result.unit.end_line),
+            (6, 11),
+            "the merged unit must be the higher-score unit, range included"
+        );
+        assert_eq!(result.unit.name, "checksum");
+
+        let spans: Vec<_> = result
+            .matches
+            .iter()
+            .map(|m| (m.line, m.end_line))
+            .collect();
+        assert!(spans.contains(&(6, 11)), "matches: {spans:?}");
+        assert!(spans.contains(&(1, 3)), "matches: {spans:?}");
     }
 
     /// The deterministic comparator must order purely by (score desc, file,
