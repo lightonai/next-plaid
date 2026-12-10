@@ -1771,14 +1771,13 @@ pub(crate) fn run_query(
             vec![]
         };
 
-        // 3. Merge results: one entry per file, span covers every matched
-        //    unit, score is the max across both calls.
+        // 3. Merge results: one entry per file, score is the max across both
+        //    calls. The higher-score unit keeps its own range together with
+        //    its code, and `matches` merges both calls' matched units.
         //
         // The previous `(file, line)` dedup was buggy: both
         // `search_hybrid_with_embedding` calls run `collapse_by_file`
-        // internally, which sets `unit.line = min(line_i)` *across that
-        // call's candidate pool*. Two pools → two different mins for the
-        // same file → same file occupied two top-K slots.
+        // internally, so the same file could occupy two top-K slots.
         use std::collections::hash_map::Entry;
         let mut merged: HashMap<PathBuf, colgrep::SearchResult> = HashMap::new();
         for result in semantic_results.into_iter().chain(hybrid_results) {
@@ -1786,8 +1785,6 @@ pub(crate) fn run_query(
             match merged.entry(key) {
                 Entry::Occupied(mut e) => {
                     let existing = e.get_mut();
-                    let new_start = existing.unit.line.min(result.unit.line);
-                    let new_end = existing.unit.end_line.max(result.unit.end_line);
                     let mut merged_result = if result.score > existing.score {
                         result.clone()
                     } else {
@@ -1799,8 +1796,6 @@ pub(crate) fn run_query(
                         result
                     };
                     merged_result.absorb_matches(&other);
-                    merged_result.unit.line = new_start;
-                    merged_result.unit.end_line = new_end;
                     *existing = merged_result;
                 }
                 Entry::Vacant(e) => {

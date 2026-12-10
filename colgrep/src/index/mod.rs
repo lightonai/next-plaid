@@ -4691,8 +4691,8 @@ impl Searcher {
         trace_log_results(query, "after_coherence_boost", &search_results, 30);
 
         // Re-sort after the penalty + boosts adjust scores, then collapse
-        // to one entry per file (merging start/end lines to cover every
-        // matched unit from that file) before truncating to top_k.
+        // to one entry per file (the leader keeps its own range; `matches`
+        // carries every matched unit's range) before truncating to top_k.
         search_results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -4797,25 +4797,23 @@ fn json_escape(out: &mut String, s: &str) {
 /// Collapse search results so each file appears at most once.
 ///
 /// Walks `results` (which the caller has already sorted by score descending)
-/// and for every file keeps the first / highest-scoring unit as the leader,
-/// then extends that leader's line range to cover every subsequent unit from
-/// the same file: `line = min(line_i)`, `end_line = max(end_line_i)`.
+/// and for every file keeps the first / highest-scoring unit as the leader.
+/// The leader keeps its own range together with its code, name and signature,
+/// so `unit.line` is the first line of `unit.code`. The file span is
+/// `line..end_line` over `matches`, which carries every matched unit with its
+/// own range.
 ///
-/// Truncates to `top_k` unique files. The leader's other metadata (name,
-/// signature, code, ...) is left untouched so consumers can still display
-/// the top unit's structural information.
+/// Truncates to `top_k` unique files.
 fn collapse_by_file(results: Vec<SearchResult>, top_k: usize) -> Vec<SearchResult> {
     let mut by_file: std::collections::HashMap<std::path::PathBuf, usize> =
         std::collections::HashMap::new();
     let mut out: Vec<SearchResult> = Vec::with_capacity(top_k.min(results.len()));
     for r in results {
         if let Some(&idx) = by_file.get(&r.unit.file) {
-            // Merge: cover the full span of all candidates from this file, and keep each
-            // candidate's own range and name.
+            // Merge every match's own range into the leader; the leader's unit (and
+            // therefore its range) stays the top-scoring candidate's.
             let leader = &mut out[idx];
             leader.absorb_matches(&r);
-            leader.unit.line = leader.unit.line.min(r.unit.line);
-            leader.unit.end_line = leader.unit.end_line.max(r.unit.end_line);
         } else {
             if out.len() >= top_k {
                 continue;
