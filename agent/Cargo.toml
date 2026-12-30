@@ -20,7 +20,9 @@ ignore = "0.4"
 shell-words = "1"
 thiserror = "1"
 ureq = { version = "2", features = ["json"] }
-hf-hub = "0.4"
+# Use ureq (rustls) without native-tls/tokio/reqwest so Linux release binaries
+# don't dynamically link libssl.so.3 / libcrypto.so.3 (issue #68).
+hf-hub = { version = "0.4", default-features = false, features = ["ureq"] }
 indicatif = "0.17"
 
 num_cpus = "1"
