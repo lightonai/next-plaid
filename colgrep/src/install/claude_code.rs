@@ -194,13 +194,20 @@ pub fn install_claude_code() -> Result<()> {
     Ok(())
 }
 
-/// Get the Claude Code settings.json path
+/// Get the Claude Code settings.json path.
+/// Honors `CLAUDE_CONFIG_DIR` when set and non-empty, falling back to `~/.claude/settings.json`.
 fn get_claude_settings_path() -> Result<PathBuf> {
+    if let Ok(config_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = config_dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join("settings.json"));
+        }
+    }
     let home = dirs::home_dir().context("Could not determine home directory")?;
     Ok(home.join(".claude").join("settings.json"))
 }
 
-/// Remove colgrep-related hooks from ~/.claude/settings.json
+/// Remove colgrep-related hooks from Claude Code's settings.json
 fn remove_hooks_from_settings() -> Result<bool> {
     let settings_path = get_claude_settings_path()?;
 
@@ -532,5 +539,28 @@ mod tests {
             .get("hooks")
             .expect("hook.json should have 'hooks' field");
         assert!(hooks.is_object(), "'hooks' should be an object");
+    }
+
+    #[test]
+    fn test_claude_settings_path_honors_claude_config_dir() {
+        let prev = std::env::var_os("CLAUDE_CONFIG_DIR");
+
+        std::env::set_var("CLAUDE_CONFIG_DIR", "/tmp/custom-claude-dir");
+        assert_eq!(
+            get_claude_settings_path().unwrap(),
+            PathBuf::from("/tmp/custom-claude-dir/settings.json")
+        );
+
+        std::env::set_var("CLAUDE_CONFIG_DIR", "   ");
+        let default_path = get_claude_settings_path().unwrap();
+        assert!(default_path.ends_with(".claude/settings.json"));
+
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        assert_eq!(get_claude_settings_path().unwrap(), default_path);
+
+        match prev {
+            Some(val) => std::env::set_var("CLAUDE_CONFIG_DIR", val),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
     }
 }
