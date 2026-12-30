@@ -77,7 +77,7 @@ next-plaid-onnx = { version = "0.2", features = ["coreml"] }
 next-plaid-onnx = { version = "0.2", features = ["directml"] }
 ```
 
-`ExecutionProvider::Auto` tries providers in order: CUDA → TensorRT → CoreML → DirectML → CPU. Set `NEXT_PLAID_FORCE_CPU=1` to bypass all GPU providers.
+`ExecutionProvider::Auto` tries providers in order: CUDA → TensorRT → CoreML → DirectML → CPU. Set `NEXT_PLAID_FORCE_CPU=1` to bypass all GPU providers. On CoreML, encoding is automatically bounded to a single session with power-of-2 sequence bucketing to prevent CoreML's per-shape plan cache from growing unboundedly.
 
 ### Token Pooling
 

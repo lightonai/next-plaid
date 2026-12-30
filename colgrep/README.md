@@ -193,7 +193,7 @@ How it works:
 - **Reproducible.** The sampling seed is fixed by default: the same question on the same repository state gives the same answer, run after run (`--agent-seed N` draws another sample).
 - **Local inference on the GPU when there is one**, on llama.cpp (GGUF weights), with every turn reusing the KV cache of the previous one:
   - **Apple Silicon**: llama.cpp is built into colgrep and runs on Metal. The static part of the prompt is also cached on disk (`~/Library/Caches/colgrep/agent-prefix`).
-  - **Linux, Windows, Intel Macs**: on first use colgrep downloads ggml-org's official llama.cpp build for the platform (~30 MB, pinned release, SHA-256 verified, cached under `~/.cache/colgrep/llama.cpp`) and runs a private `llama-server` for the session. It ships CPU kernels for every x86 generation (SSE4.2 to AVX-512, picked at runtime) and ARM64, and a Vulkan backend: NVIDIA, AMD and Intel GPUs are used automatically when their driver is installed (on Linux, if the distribution left out the Vulkan loader, colgrep fetches a pinned one, ~200 KB, SHA-256 verified), the CPU otherwise. The model runs on a single GPU, the one with the most free memory. The server is bound to `127.0.0.1` and stops with colgrep.
+  - **Linux, Windows, Intel Macs**: on first use colgrep downloads ggml-org's official llama.cpp build for the platform (~30 MB, pinned release, SHA-256 verified, cached under `~/.cache/colgrep/llama.cpp`) and runs a private `llama-server` for the session. It ships CPU kernels for every x86 generation (SSE4.2 to AVX-512, picked at runtime) and ARM64, and a Vulkan backend: NVIDIA, AMD and Intel GPUs are used automatically when their driver is installed (on Linux, if the distribution left out the Vulkan loader, colgrep fetches a pinned one, ~200 KB, SHA-256 verified), the CPU otherwise. The model runs on a single GPU, preferring discrete GPUs over integrated ones and breaking ties by most free memory. The server is bound to `127.0.0.1` and stops with colgrep.
 
 Measured on an M3 Pro (Q8_0 weights, typical 6–10 turn sessions): **~20 s per question on Metal, ~75–90 s on CPU only**, 3–4 GB peak memory. The first run after installing a new binary also compiles the Metal shaders once (~20 s). `--force-cpu` (or `--agent-gpu-layers 0`) keeps the model on the CPU.
 
@@ -355,6 +355,14 @@ colgrep settings --fp32
 # Reset precision to the build default (FP32 on CUDA, INT8 otherwise)
 colgrep settings --default-precision
 
+# Force GPU or CPU persistently, or reset to auto
+colgrep settings --force-gpu
+colgrep settings --force-cpu
+colgrep settings --default-acceleration
+
+# Set default color output (auto, always, never)
+colgrep settings --color auto
+
 # macOS/CoreML: compiled models are cached by default under
 # ~/Library/Caches/next-plaid/coreml (persists across runs = faster startup, and
 # avoids the restricted-$TMPDIR failure). Override the location if you want:
@@ -417,7 +425,8 @@ Default when unset (`--parallel 0`):
 
 On a CPU build, raising sessions speeds up cold indexing roughly linearly with cores at only
 a modest, bounded memory increase. On accelerator builds the trade-off is steeper, so the
-default stays at 1 — raise it explicitly with `--parallel` if you have the device memory.
+default stays at 1 — raise it explicitly with `--parallel` if you have the device memory
+(CoreML is always capped at 1 session to avoid duplicating its per-shape Espresso cache).
 
 ### Binary Embedding Storage
 
@@ -492,14 +501,14 @@ The `--semantic-only` CLI flag works as a one-shot override without changing the
 
 ### Relative Paths
 
-By default, colgrep displays absolute file paths in search output. You can switch to relative paths (relative to the current working directory) to improve readability and save ~35% tokens when used with LLMs:
+By default, colgrep displays relative file paths (relative to the current working directory) to improve readability and save ~35% tokens when used with LLMs. You can switch to absolute paths persistently:
 
 ```bash
-# Enable relative paths
-colgrep settings --relative-paths
-
-# Revert to absolute paths (default)
+# Switch to absolute paths
 colgrep settings --no-relative-paths
+
+# Revert to relative paths (default)
+colgrep settings --relative-paths
 ```
 
 > **Note:** JSON output (`--json`) always uses absolute paths regardless of this setting.
@@ -553,7 +562,7 @@ colgrep set-model lightonai/LateOn-Code
 HF_TOKEN=hf_xxx colgrep set-model myorg/private-model
 ```
 
-Config stored at `~/.config/colgrep/config.json`.
+Config stored at `~/.config/colgrep/config.json` (honors `XDG_CONFIG_HOME`; existing configs in the legacy data directory are read automatically as a fallback).
 
 ---
 
@@ -579,7 +588,7 @@ The Claude Code integration installs session and task hooks that:
 - Propagate colgrep instructions to spawned sub-agents via task hooks
 - Follow the [hook mode](#hook-mode): plain `colgrep`, `colgrep --agent`, or both (the default)
 
-This means Claude Code automatically uses `colgrep` as its primary search tool wherever it is ready to answer.
+This means Claude Code automatically uses `colgrep` as its primary search tool wherever it is ready to answer. Honors `CLAUDE_CONFIG_DIR` when set (defaults to `~/.claude`).
 
 ### Kimi Code Integration
 
@@ -691,7 +700,7 @@ The search pipeline:
 3. If `-e` pattern is provided: **regex filter** candidates, then score semantically
 4. **ColBERT MaxSim** scoring against the PLAID index
 5. **FTS5 BM25** keyword search against trigram-indexed metadata (names, code, paths, signatures)
-6. **RRF fusion** merges semantic and keyword rankings (alpha=0.75 favoring semantic)
+6. **RRF fusion** merges semantic and keyword rankings (default `alpha=0.60`, favoring semantic)
 7. **Demote** test functions unless the query mentions "test"
 8. **Find representative lines** using weighted token matching with a sliding window
 
@@ -923,13 +932,20 @@ Lookup order:
 
 ## Environment Variables
 
-| Variable                 | Description                          |
-| ------------------------ | ------------------------------------ |
-| `ORT_DYLIB_PATH`         | Path to ONNX Runtime library         |
-| `XDG_DATA_HOME`          | Override data directory              |
-| `XDG_CONFIG_HOME`        | Override config directory            |
-| `HF_TOKEN`               | HuggingFace token for private models |
-| `HUGGING_FACE_HUB_TOKEN` | Alternative HF token variable        |
+| Variable                 | Description                                                        |
+| ------------------------ | ------------------------------------------------------------------ |
+| `ORT_DYLIB_PATH`         | Path to ONNX Runtime library                                       |
+| `XDG_DATA_HOME`          | Override data directory                                            |
+| `XDG_CONFIG_HOME`        | Override config directory                                          |
+| `COLGREP_DATA_DIR`       | Override data directory for indexes                                |
+| `COLGREP_FORCE_GPU`      | Force GPU execution (`1`/`true`; errors if unavailable)            |
+| `COLGREP_FORCE_CPU`      | Force CPU execution (`1`/`true`)                                   |
+| `COLGREP_ALPHA`          | Override default hybrid search alpha (`0.0`–`1.0`, default `0.60`) |
+| `CLAUDE_CONFIG_DIR`      | Override Claude Code config directory (default: `~/.claude`)       |
+| `NO_COLOR`               | Disable ANSI color output when set                                 |
+| `CLICOLOR_FORCE`         | Force ANSI color output even when stdout is not a TTY              |
+| `HF_TOKEN`               | HuggingFace token for private models                               |
+| `HUGGING_FACE_HUB_TOKEN` | Alternative HF token variable                                      |
 
 ---
 
