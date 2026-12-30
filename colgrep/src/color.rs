@@ -2,7 +2,7 @@
 //!
 //! colgrep emits color through two independent channels:
 //! 1. the `colored` crate (`.cyan()`, `.dimmed()`, …) for headers and line numbers, and
-//! 2. raw ANSI escapes from `syntect` syntax highlighting in [`crate::display`].
+//! 2. raw ANSI escapes from `syntect` syntax highlighting in the binary's `display` module.
 //!
 //! `colored` honors its own override, but `syntect` does not — so without a single switch the
 //! two disagree and `NO_COLOR` can't fully strip escapes. This module resolves one decision
