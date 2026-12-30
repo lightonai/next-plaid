@@ -98,8 +98,8 @@ aarch64-apple-darwin = "macos-14"
 x86_64-apple-darwin = "macos-15"
 aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
 
-# hf-hub uses native-tls: make sure every Linux runner (including the ARM one)
-# has the OpenSSL headers.
+# ort-sys's build script uses ureq/native-tls on Linux runners; runtime TLS in
+# colgrep/agent uses pure-Rust rustls (no runtime libssl.so dependency).
 [workspace.metadata.dist.dependencies.apt]
 libssl-dev = "*"
 pkg-config = "*"

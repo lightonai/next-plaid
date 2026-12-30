@@ -855,6 +855,44 @@ impl DocumentEmbeddingStream {
     }
 }
 
+/// Returns `true` when this builder/model targets the CoreML execution provider.
+///
+/// CoreML's Espresso backend permanently caches one compiled execution plan per
+/// distinct `(batch_size, seq_len)` input shape (~100–850 MiB per shape at `B=1`,
+/// scaling linearly with `B` and with the number of sessions). Bounding CoreML to
+/// a single session and a small power-of-2 set of `[1, L]` shapes keeps memory
+/// flat regardless of corpus size (issue #163).
+fn is_coreml_provider(ep: ExecutionProvider) -> bool {
+    match ep {
+        ExecutionProvider::CoreML => true,
+        ExecutionProvider::Auto => {
+            cfg!(all(
+                feature = "coreml",
+                not(feature = "cuda"),
+                not(feature = "tensorrt")
+            )) && !is_force_cpu()
+        }
+        _ => false,
+    }
+}
+
+/// Quantize a document sequence length to a small power-of-2 set of CoreML buckets
+/// (`128, 256, 512, 1024, 2048, ...`, clamped to `max_len`) so CoreML compiles at
+/// most a handful of `[1, L]` shapes instead of hundreds of variable shapes (#163).
+fn coreml_bucket_len(prepared_len: usize, max_len: usize) -> usize {
+    let max_len = max_len.max(1);
+    let target = prepared_len.max(1).min(max_len);
+    let mut bucket = 128usize.min(max_len);
+    while bucket < target {
+        let next = bucket.saturating_mul(2);
+        if next >= max_len {
+            return max_len;
+        }
+        bucket = next;
+    }
+    bucket
+}
+
 /// Builder for configuring [`Colbert`].
 ///
 /// # Example
@@ -1003,28 +1041,37 @@ impl ColbertBuilder {
         update_token_ids(&mut config, &tokenizer);
         let skiplist_ids = build_skiplist(&config, &tokenizer);
 
+        // CoreML shares a single GPU/ANE and duplicates its per-shape Espresso cache
+        // in every session; multiple sessions multiply RAM usage and trigger macOS
+        // "Context leak detected" warnings without improving throughput (#163).
+        let effective_num_sessions = if is_coreml_provider(self.execution_provider) {
+            1
+        } else {
+            self.num_sessions
+        };
+
         // For GPU execution, cap intra-op threads to 1 — the GPU handles parallelism
         // and extra threads only cause ORT to allocate per-thread CUDA workspace buffers,
         // wasting GPU memory. The high thread count only benefits CPU sessions.
         let threads_per_session = if matches!(
             self.execution_provider,
-            ExecutionProvider::Cuda | ExecutionProvider::Auto
-        ) && self.num_sessions == 1
+            ExecutionProvider::Cuda | ExecutionProvider::CoreML | ExecutionProvider::Auto
+        ) && effective_num_sessions == 1
         {
             1
         } else {
             self.threads_per_session
         };
 
-        let mut sessions = Vec::with_capacity(self.num_sessions);
-        for _i in 0..self.num_sessions {
+        let mut sessions = Vec::with_capacity(effective_num_sessions);
+        for _i in 0..effective_num_sessions {
             let builder = Session::builder()
                 .map_err(|e| anyhow::anyhow!("Failed to create ONNX session builder: {e:?}"))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| anyhow::anyhow!("Failed to set ONNX optimization level: {e:?}"))?
                 .with_intra_threads(threads_per_session)
                 .map_err(|e| anyhow::anyhow!("Failed to set ONNX intra-op threads: {e:?}"))?
-                .with_inter_threads(if self.num_sessions > 1 { 1 } else { 2 })
+                .with_inter_threads(if effective_num_sessions > 1 { 1 } else { 2 })
                 .map_err(|e| anyhow::anyhow!("Failed to set ONNX inter-op threads: {e:?}"))?;
             // Disable memory pattern optimization for all providers.
             // On CPU this helps with variable-length sequences (~7% speedup).
@@ -1044,7 +1091,7 @@ impl ColbertBuilder {
         }
 
         // Determine batch size
-        let batch_size = self.batch_size.unwrap_or(if self.num_sessions > 1 {
+        let batch_size = self.batch_size.unwrap_or(if effective_num_sessions > 1 {
             2 // Small batches optimal for parallel sessions
         } else {
             match self.execution_provider {
@@ -1130,6 +1177,13 @@ impl Colbert {
             return Ok(Vec::new());
         }
 
+        // Route CoreML through fixed power-of-2 `[1, L]` batching so CoreML's
+        // per-shape Espresso cache stays strictly bounded (issue #163).
+        if is_coreml_provider(self.requested_execution_provider) {
+            let batches = self.tokenize_documents_in_batches(documents)?;
+            return self.encode_prepared_document_batches(batches);
+        }
+
         if self.sessions.len() == 1 {
             self.encode_single_session(documents, false, true)
         } else {
@@ -1152,6 +1206,40 @@ impl Colbert {
         let processed_texts = preprocess_texts(&self.config, documents);
         let tokenized = tokenize_processed_texts_individually(&self.tokenizer, &processed_texts)?;
         let truncate_limit = self.config.document_length.saturating_sub(1);
+
+        // CoreML path: emit fixed `B = 1` batches padded to power-of-2 sequence lengths
+        // (`128, 256, 512, 1024, ...`), sorted by bucket length. CoreML's Espresso
+        // backend retains a compiled plan per distinct `(batch_size, seq_len)` shape
+        // (and FP32 ModernBERT models reject `B > 1` with CoreML error -1). Running
+        // fixed `[1, L]` shapes contiguously by bucket bounds CoreML memory to at most
+        // a handful of plans regardless of corpus size (#163).
+        if is_coreml_provider(self.requested_execution_provider) {
+            let max_len = self.config.document_length;
+            let mut items: Vec<(usize, usize, TokenizedDocument)> = tokenized
+                .into_iter()
+                .enumerate()
+                .map(|(idx, encoding)| {
+                    let prepared_len = encoding.ids.len().min(truncate_limit) + 1;
+                    let bucket_len = coreml_bucket_len(prepared_len, max_len);
+                    (bucket_len, idx, encoding)
+                })
+                .collect();
+            items.sort_by_key(|(bucket_len, _, _)| *bucket_len);
+            let mut batches = Vec::with_capacity(items.len());
+            for (bucket_len, orig_idx, encoding) in items {
+                batches.push(prepare_batch_from_tokenized_documents(
+                    &self.tokenizer,
+                    &self.config,
+                    vec![encoding],
+                    false,
+                    true,
+                    vec![orig_idx],
+                    Some(bucket_len),
+                )?);
+            }
+            return Ok(batches);
+        }
+
         let use_gpu_batch_modes =
             !matches!(self.requested_execution_provider, ExecutionProvider::Cpu);
         let use_dynamic_batch = self.dynamic_batch && use_gpu_batch_modes;
@@ -1436,6 +1524,7 @@ impl Colbert {
             });
         }
 
+        let use_coreml_bucketing = is_coreml_provider(self.requested_execution_provider);
         let chunk_queue = Arc::new(Mutex::new(self.build_document_work_queue(documents)));
         let (raw_tx, raw_rx) = mpsc::channel::<Result<RawDocumentEmbeddingChunk>>();
 
@@ -1447,6 +1536,7 @@ impl Colbert {
             let tokenizer = Arc::clone(&self.tokenizer);
             let config = Arc::clone(&self.config);
             let skiplist_ids = Arc::clone(&self.skiplist_ids);
+            let coreml_model = use_coreml_bucketing.then(|| self.clone());
 
             handles.push(
                 std::thread::Builder::new()
@@ -1463,7 +1553,15 @@ impl Colbert {
 
                         let text_refs: Vec<&str> =
                             chunk_texts.iter().map(|text| text.as_str()).collect();
-                        let result = {
+                        let result = if let Some(model) = coreml_model.as_ref() {
+                            model.encode_documents_raw(&text_refs).map(|embeddings| {
+                                RawDocumentEmbeddingChunk {
+                                    chunk_index,
+                                    start_offset,
+                                    embeddings,
+                                }
+                            })
+                        } else {
                             let mut session = session_mutex.lock().unwrap();
                             encode_batch_with_session(
                                 &mut session,
@@ -2869,5 +2967,26 @@ mod tests {
             assert!(budget >= last, "budget regressed at {free} GiB");
             last = budget;
         }
+    }
+
+    #[test]
+    fn coreml_bucket_len_bounds_distinct_shapes() {
+        let max_len = 8192;
+        let mut unique = std::collections::BTreeSet::new();
+        for len in 1..=max_len {
+            let bucket = coreml_bucket_len(len, max_len);
+            assert!(bucket >= len && bucket <= max_len);
+            unique.insert(bucket);
+        }
+        assert_eq!(
+            unique.into_iter().collect::<Vec<_>>(),
+            vec![128, 256, 512, 1024, 2048, 4096, 8192]
+        );
+        // Non-power-of-two max_len clamps cleanly
+        assert_eq!(coreml_bucket_len(50, 300), 128);
+        assert_eq!(coreml_bucket_len(200, 300), 256);
+        assert_eq!(coreml_bucket_len(280, 300), 300);
+        assert_eq!(coreml_bucket_len(400, 300), 300);
+        assert_eq!(coreml_bucket_len(10, 64), 64);
     }
 }

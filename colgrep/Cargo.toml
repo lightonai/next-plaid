@@ -87,9 +87,6 @@ tree-sitter-powershell = "0.26"
 tree-sitter-systemverilog = "0.4"
 tree-sitter-vhdl = "1.4"
 
-# === Model download ===
-hf-hub = "0.4"
-
 # === ONNX Runtime setup ===
 ureq = "2"
 flate2 = "1"

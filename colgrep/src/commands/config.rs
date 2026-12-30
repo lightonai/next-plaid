@@ -4,8 +4,8 @@ use anyhow::Result;
 
 use crate::cli::AgentSettingsArgs;
 use colgrep::{
-    ensure_model, ensure_onnx_runtime, Config, DEFAULT_MAX_RECURSION_DEPTH, DEFAULT_MODEL,
-    DEFAULT_POOL_FACTOR,
+    acceleration::AccelerationMode, color::ColorChoice, ensure_model, ensure_onnx_runtime, Config,
+    DEFAULT_MAX_RECURSION_DEPTH, DEFAULT_MODEL, DEFAULT_POOL_FACTOR,
 };
 
 fn format_parallel_setting(config: &Config) -> String {
@@ -105,6 +105,10 @@ pub fn cmd_config(
     fp32: bool,
     int8: bool,
     default_precision: bool,
+    force_cpu: bool,
+    force_gpu: bool,
+    default_acceleration: bool,
+    color: Option<ColorChoice>,
     coreml_cache_dir: Option<String>,
     clear_coreml_cache_dir: bool,
     pool_factor: Option<usize>,
@@ -152,6 +156,10 @@ pub fn cmd_config(
         && !fp32
         && !int8
         && !default_precision
+        && !force_cpu
+        && !force_gpu
+        && !default_acceleration
+        && color.is_none()
         && coreml_cache_dir.is_none()
         && !clear_coreml_cache_dir
         && pool_factor.is_none()
@@ -188,6 +196,18 @@ pub fn cmd_config(
             println!("  precision:   {}", precision);
         } else {
             println!("  precision:   {} (build default)", precision);
+        }
+
+        // Acceleration mode
+        match config.acceleration {
+            Some(mode) => println!("  accel:       {}", mode.as_str()),
+            None => println!("  accel:       auto (default)"),
+        }
+
+        // Color
+        match config.color {
+            Some(choice) => println!("  color:       {}", choice.as_str()),
+            None => println!("  color:       auto (default)"),
         }
 
         // CoreML model cache directory (issue #129)
@@ -233,9 +253,13 @@ pub fn cmd_config(
 
         // relative paths
         if config.use_relative_paths() {
-            println!("  rel-paths:   true");
+            if config.relative_paths.is_some() {
+                println!("  rel-paths:   true");
+            } else {
+                println!("  rel-paths:   true (default)");
+            }
         } else {
-            println!("  rel-paths:   false (default)");
+            println!("  rel-paths:   false");
         }
 
         // hybrid search
@@ -310,6 +334,10 @@ pub fn cmd_config(
         println!();
         println!("Use --k or --n to set values. Use 0 to reset to default.");
         println!("Use --fp32 or --int8 to change model precision.");
+        println!(
+            "Use --force-gpu, --force-cpu, or --default-acceleration to configure GPU/CPU mode."
+        );
+        println!("Use --color <auto|always|never> to set default color output.");
         println!("Use --pool-factor to set embedding compression (1=disabled, 2+=enabled). Use 0 to reset.");
         println!("Use --parallel to set number of parallel ONNX sessions. Use 0 to reset to auto (CPU count).");
         println!("Use --batch-size to set batch size per session. Use 0 to reset to default (1).");
@@ -367,6 +395,33 @@ pub fn cmd_config(
     } else if default_precision {
         config.clear_fp32();
         println!("✅ Reset model precision to build default (FP32 on CUDA, INT8 otherwise)");
+        changed = true;
+    }
+
+    // Set acceleration mode (force-gpu / force-cpu / auto)
+    if force_gpu {
+        config.set_acceleration_mode(AccelerationMode::ForceGpu);
+        println!("✅ Set acceleration mode to force-gpu");
+        changed = true;
+    } else if force_cpu {
+        config.set_acceleration_mode(AccelerationMode::ForceCpu);
+        println!("✅ Set acceleration mode to force-cpu");
+        changed = true;
+    } else if default_acceleration {
+        config.clear_acceleration_mode();
+        println!("✅ Reset acceleration mode to auto (default)");
+        changed = true;
+    }
+
+    // Set color output preference
+    if let Some(choice) = color {
+        if choice == ColorChoice::Auto {
+            config.clear_color();
+            println!("✅ Reset color output to auto (default)");
+        } else {
+            config.set_color(choice);
+            println!("✅ Set color output to {}", choice.as_str());
+        }
         changed = true;
     }
 
@@ -456,7 +511,7 @@ pub fn cmd_config(
         println!("✅ Enabled relative paths in search output");
         changed = true;
     } else if no_relative_paths {
-        config.clear_relative_paths();
+        config.set_relative_paths(false);
         println!("✅ Disabled relative paths (absolute paths are now default)");
         changed = true;
     }
