@@ -458,13 +458,127 @@ fn parse_gpus(list: &str) -> Vec<Gpu> {
         .collect()
 }
 
-/// The GPU with the most free memory (the first one on ties): one device is plenty for
-/// the agent's model, and on a shared machine this avoids the busy ones.
+/// Preference tier for GPU selection when `llama-server --list-devices` reports
+/// multiple devices (e.g., a laptop with both a discrete GPU and an integrated GPU
+/// whose shared system RAM reports more "free" memory than the discrete GPU's VRAM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GpuTier {
+    Software = 0,
+    Integrated = 1,
+    Discrete = 2,
+}
+
+fn gpu_tier(name: &str) -> GpuTier {
+    let lower = name.to_ascii_lowercase();
+
+    // Software Vulkan rasterizers.
+    if lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("microsoft basic render")
+    {
+        return GpuTier::Software;
+    }
+
+    // Explicit integrated markers.
+    if lower.contains("igpu") || lower.contains("integrated") {
+        return GpuTier::Integrated;
+    }
+
+    // Intel integrated GPUs (exclude discrete Intel Arc A/B/Pro cards).
+    if lower.contains("intel")
+        && (lower.contains("uhd graphics")
+            || lower.contains("hd graphics")
+            || lower.contains("iris")
+            || lower.contains("xe graphics")
+            || lower.contains("raptor lake")
+            || lower.contains("alder lake")
+            || lower.contains("meteor lake")
+            || lower.contains("lunar lake")
+            || lower.contains("arrow lake")
+            || lower.contains("tiger lake")
+            || lower.contains("ice lake")
+            || lower.contains("comet lake")
+            || lower.contains("coffee lake")
+            || lower.contains("kaby lake")
+            || lower.contains("skylake"))
+    {
+        return GpuTier::Integrated;
+    }
+
+    // AMD integrated GPUs (Ryzen APUs):
+    // - Generic marketing name: "AMD Radeon(TM) Graphics" / "AMD Radeon Graphics"
+    // - RDNA2/3/3.5 mobile/desktop iGPU models: 610M/660M/680M/740M/760M/780M/840M/860M/880M/890M
+    // - Vega APU models: Vega 3..11 (distinct from discrete Vega 56/64)
+    // - Mesa RADV APU codenames in parentheses
+    if lower.contains("radeon(tm) graphics")
+        || lower.contains("radeon graphics")
+        || lower.contains("radv renoir")
+        || lower.contains("radv cezanne")
+        || lower.contains("radv barcelo")
+        || lower.contains("radv rembrandt")
+        || lower.contains("radv phoenix")
+        || lower.contains("radv hawk point")
+        || lower.contains("radv strix")
+        || lower.contains("radv van gogh")
+        || lower.contains("radv vangogh")
+        || lower.contains("radv raven")
+        || lower.contains("radv picasso")
+        || lower.contains("radv mendocino")
+        || lower.contains("radv krackan")
+        || lower.contains("radv raphael")
+        || lower.contains("radv granite ridge")
+        || is_amd_igpu_model(&lower)
+    {
+        return GpuTier::Integrated;
+    }
+
+    GpuTier::Discrete
+}
+
+/// Detect AMD APU model numbers like "Radeon 890M", "Radeon 780M", "Radeon 680M",
+/// or "Radeon Vega 8" without matching discrete mobile GPUs like "Radeon RX 7600M".
+fn is_amd_igpu_model(lower: &str) -> bool {
+    if !lower.contains("radeon") {
+        return false;
+    }
+    const VEGA_IGPUS: &[&str] = &[
+        "vega 3", "vega 6", "vega 7", "vega 8", "vega 9", "vega 10", "vega 11",
+    ];
+    if VEGA_IGPUS.iter().any(|v| lower.contains(v)) {
+        return true;
+    }
+    // 3-digit M-suffix Radeon iGPUs (e.g. 610m, 660m, 680m, 740m, 760m, 780m, 840m, 860m, 880m, 890m).
+    // Discrete mobile AMD cards use "RX" + 4 digits (e.g. RX 6800M, RX 7600M).
+    !lower.contains(" rx ")
+        && lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| {
+                let b = tok.as_bytes();
+                b.len() == 4
+                    && b[0].is_ascii_digit()
+                    && b[1].is_ascii_digit()
+                    && b[2].is_ascii_digit()
+                    && b[3] == b'm'
+            })
+}
+
+/// The best GPU to run on: prefers discrete GPUs over integrated/software ones (since
+/// iGPUs share system RAM and often report more "free" memory than a discrete card's
+/// dedicated VRAM), then breaks ties by most free memory (first one on equal memory).
 fn best_gpu(gpus: Vec<Gpu>) -> Option<Gpu> {
     gpus.into_iter()
         .fold(None, |best: Option<Gpu>, g| match best {
-            Some(b) if b.free_mib >= g.free_mib => Some(b),
-            _ => Some(g),
+            Some(b) => {
+                let b_key = (gpu_tier(&b.name), b.free_mib);
+                let g_key = (gpu_tier(&g.name), g.free_mib);
+                if b_key >= g_key {
+                    Some(b)
+                } else {
+                    Some(g)
+                }
+            }
+            None => Some(g),
         })
 }
 
@@ -586,5 +700,24 @@ mod tests {
         let list = "Available devices:\n  Vulkan0: NVIDIA H100 80GB HBM3 (81559 MiB, 2000 MiB free)\n  Vulkan1: NVIDIA H100 80GB HBM3 (81559 MiB, 81078 MiB free)\n  Vulkan2: NVIDIA H100 80GB HBM3 (81559 MiB, 81078 MiB free)\n";
         assert_eq!(best_gpu(parse_gpus(list)).unwrap().id, "Vulkan1");
         assert_eq!(best_gpu(Vec::new()), None);
+    }
+
+    #[test]
+    fn prefers_discrete_gpu_over_integrated_gpu_with_more_shared_ram() {
+        // Hybrid laptop (#201): Radeon 890M iGPU reports more free shared RAM than RTX 4070 VRAM.
+        let laptop = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 4070 Laptop GPU (8188 MiB, 7837 MiB free)\n  Vulkan1: AMD Radeon 890M Graphics (RADV STRIX) (16107 MiB, 14444 MiB free)\n";
+        assert_eq!(best_gpu(parse_gpus(laptop)).unwrap().id, "Vulkan0");
+
+        // Reversed order + Intel iGPU.
+        let intel_hybrid = "Available devices:\n  Vulkan0: Intel(R) Iris(R) Xe Graphics (16384 MiB, 15000 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 (8188 MiB, 7500 MiB free)\n";
+        assert_eq!(best_gpu(parse_gpus(intel_hybrid)).unwrap().id, "Vulkan1");
+
+        // Discrete mobile AMD GPU (RX 7600M) stays Discrete, not confused with 3-digit iGPUs.
+        let amd_discrete = "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (RADV REMBRANDT) (16000 MiB, 14000 MiB free)\n  Vulkan1: AMD Radeon RX 7600M XT (8176 MiB, 7800 MiB free)\n";
+        assert_eq!(best_gpu(parse_gpus(amd_discrete)).unwrap().id, "Vulkan1");
+
+        // Integrated-only system still selects the iGPU (and prefers it over llvmpipe).
+        let igpu_only = "Available devices:\n  Vulkan0: llvmpipe (LLVM 19.1.0, 256 bits) (32000 MiB, 30000 MiB free)\n  Vulkan1: AMD Radeon 780M (16000 MiB, 12000 MiB free)\n";
+        assert_eq!(best_gpu(parse_gpus(igpu_only)).unwrap().id, "Vulkan1");
     }
 }
