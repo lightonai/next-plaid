@@ -1,5 +1,4 @@
 mod cli;
-mod color;
 mod commands;
 mod display;
 mod scoring;
@@ -12,7 +11,7 @@ use rayon::ThreadPoolBuilder;
 
 use colgrep::{
     acceleration::{apply_acceleration_mode, env_acceleration_mode, AccelerationMode},
-    install_claude_code, install_codex, install_copilot, install_hermes, install_kimi,
+    color, install_claude_code, install_codex, install_copilot, install_hermes, install_kimi,
     install_opencode, setup_signal_handler, uninstall_all, uninstall_claude_code, uninstall_codex,
     uninstall_copilot, uninstall_hermes, uninstall_kimi, uninstall_opencode, Config,
 };
@@ -95,17 +94,24 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    let saved_config = Config::load().unwrap_or_default();
+
     // Resolve --color once, before any output, so both the `colored` crate and the syntect
     // highlighter agree on whether to emit ANSI escapes.
-    color::init(cli.color);
+    color::init(cli.color.unwrap_or_else(|| saved_config.get_color()));
 
     let env_mode = env_acceleration_mode()?;
-    let acceleration_mode = if cli.force_cpu {
+    let is_settings_cmd = matches!(cli.command, Some(Commands::Settings { .. }));
+    let acceleration_mode = if is_settings_cmd {
+        env_mode
+    } else if cli.force_cpu {
         AccelerationMode::ForceCpu
     } else if cli.force_gpu {
         AccelerationMode::ForceGpu
-    } else {
+    } else if env_mode != AccelerationMode::Auto {
         env_mode
+    } else {
+        saved_config.get_acceleration_mode()
     };
     apply_acceleration_mode(acceleration_mode);
     apply_coreml_cache_dir();
@@ -114,7 +120,7 @@ fn main() -> Result<()> {
 
     // Handle global flags before subcommands
     if cli.install_agent {
-        return cmd_install_agent(cli.force_cpu);
+        return cmd_install_agent(acceleration_mode == AccelerationMode::ForceCpu);
     }
 
     if cli.install_claude_code {
@@ -353,6 +359,7 @@ fn main() -> Result<()> {
             fp32,
             int8,
             default_precision,
+            default_acceleration,
             coreml_cache_dir,
             clear_coreml_cache_dir,
             pool_factor,
@@ -382,6 +389,10 @@ fn main() -> Result<()> {
             fp32,
             int8,
             default_precision,
+            cli.force_cpu,
+            cli.force_gpu,
+            default_acceleration,
+            cli.color,
             coreml_cache_dir,
             clear_coreml_cache_dir,
             pool_factor,
@@ -417,7 +428,7 @@ fn main() -> Result<()> {
                 cli.context_lines,
                 cli.auto_confirm,
                 cli.no_update,
-                cli.force_cpu,
+                acceleration_mode == AccelerationMode::ForceCpu,
             ),
             None => anyhow::bail!(
                 "--agent needs a query, e.g. colgrep --agent \"where are sessions expired\""

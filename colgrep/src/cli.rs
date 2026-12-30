@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::color::ColorChoice;
+use colgrep::color::ColorChoice;
 
 pub const MAIN_HELP: &str = "\
 EXAMPLES:
@@ -73,7 +73,12 @@ SUPPORTED LANGUAGES (65 code languages, 11 text formats; see the README):
 
 ENVIRONMENT:
     Indexes are stored in ~/.local/share/colgrep/ (or $XDG_DATA_HOME/colgrep)
-    Config is stored in ~/.config/colgrep/ (or $XDG_CONFIG_HOME/colgrep)";
+    Config is stored in ~/.config/colgrep/ (or $XDG_CONFIG_HOME/colgrep)
+    COLGREP_FORCE_GPU=1  Force GPU execution for all runtime paths
+    COLGREP_FORCE_CPU=1  Force CPU execution for all runtime paths
+    COLGREP_DATA_DIR     Override index storage directory
+    ORT_DYLIB_PATH       Override path to the ONNX Runtime shared library
+    HF_TOKEN             HuggingFace token for private models";
 
 pub const SEARCH_HELP: &str = "\
 EXAMPLES:
@@ -270,6 +275,14 @@ EXAMPLES:
 
     # Show relative paths in search output (default, saves tokens for LLM usage)
     colgrep settings --relative-paths
+
+    # Persist GPU or CPU acceleration mode (or reset to auto)
+    colgrep settings --force-gpu
+    colgrep settings --force-cpu
+    colgrep settings --default-acceleration
+
+    # Set default color output mode (auto, always, never)
+    colgrep settings --color never
 
     # Agent (colgrep --agent): switch model, prompt, template or sampling
     colgrep settings --agent-model lightonai/colgrep-agent-2B-GGUF
@@ -521,13 +534,8 @@ pub struct Cli {
 
     /// When to colorize output and syntax highlighting: auto, always, or never.
     /// `never` emits plain text with no ANSI escape sequences (useful for agents/pipes).
-    #[arg(
-        long = "color",
-        value_name = "WHEN",
-        default_value = "auto",
-        global = true
-    )]
-    pub color: ColorChoice,
+    #[arg(long = "color", value_name = "WHEN", global = true)]
+    pub color: Option<ColorChoice>,
 
     /// Force CPU execution for all runtime paths
     #[arg(long = "force-cpu", global = true, conflicts_with = "force_gpu")]
@@ -777,11 +785,15 @@ pub enum Commands {
         #[arg(long = "no-verbose", conflicts_with = "verbose")]
         no_verbose: bool,
 
-        /// Show relative paths in search output (relative to current directory)
+        /// Reset acceleration mode to auto (clears persisted --force-gpu / --force-cpu)
+        #[arg(long = "default-acceleration", conflicts_with_all = ["force_cpu", "force_gpu"])]
+        default_acceleration: bool,
+
+        /// Show relative paths in search output (relative to current directory, default)
         #[arg(long = "relative-paths", conflicts_with = "no_relative_paths")]
         relative_paths: bool,
 
-        /// Show absolute paths in search output (this is the default)
+        /// Show absolute paths in search output
         #[arg(long = "no-relative-paths", conflicts_with = "relative_paths")]
         no_relative_paths: bool,
 
@@ -801,7 +813,7 @@ pub enum Commands {
         hook_mode: Option<String>,
 
         /// Set hybrid search alpha: balance between keyword (0.0) and semantic (1.0).
-        /// Default: 0.75. Use 0 to reset to default.
+        /// Default: 0.60. Use 0 to reset to default.
         #[arg(long, value_name = "FLOAT")]
         alpha: Option<f32>,
 
@@ -1009,5 +1021,33 @@ mod tests {
         );
         assert_eq!(cli.text_pattern.as_deref(), Some("Client"));
         assert_eq!(cli.top_k, Some(10));
+    }
+
+    #[test]
+    fn settings_accepts_force_gpu_cpu_default_acceleration_and_color() {
+        let cli = Cli::try_parse_from(["colgrep", "settings", "--force-gpu"]).unwrap();
+        assert!(cli.force_gpu);
+        assert!(matches!(cli.command, Some(super::Commands::Settings { .. })));
+
+        let cli = Cli::try_parse_from(["colgrep", "settings", "--default-acceleration"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(super::Commands::Settings {
+                default_acceleration: true,
+                ..
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["colgrep", "settings", "--color", "never"]).unwrap();
+        assert_eq!(cli.color, Some(colgrep::color::ColorChoice::Never));
+
+        // --default-acceleration conflicts with --force-gpu
+        assert!(Cli::try_parse_from([
+            "colgrep",
+            "settings",
+            "--force-gpu",
+            "--default-acceleration"
+        ])
+        .is_err());
     }
 }

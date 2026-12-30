@@ -6,6 +6,7 @@
 //! - **tree-sitter** - Multi-language code parsing
 
 pub mod acceleration;
+pub mod color;
 pub mod config;
 pub mod embed;
 pub mod index;

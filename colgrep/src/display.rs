@@ -516,7 +516,7 @@ pub fn print_highlighted_ranges(
     unit_end: usize,
     line_num_width: usize,
 ) {
-    if !crate::color::colorize_enabled() {
+    if !colgrep::color::colorize_enabled() {
         print_plain_ranges(lines, ranges, unit_end, line_num_width);
         return;
     }
@@ -584,7 +584,7 @@ pub fn print_highlighted_content(
     let display_end = end_line.min(start_line.saturating_add(max_lines));
     let truncated = end_line > display_end;
 
-    if !crate::color::colorize_enabled() {
+    if !colgrep::color::colorize_enabled() {
         for (i, line) in lines[start_line..display_end].iter().enumerate() {
             let line_num = start_line + i + 1;
             println!(
