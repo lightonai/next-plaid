@@ -1554,13 +1554,13 @@ impl Colbert {
                         let text_refs: Vec<&str> =
                             chunk_texts.iter().map(|text| text.as_str()).collect();
                         let result = if let Some(model) = coreml_model.as_ref() {
-                            model
-                                .encode_documents_raw(&text_refs)
-                                .map(|embeddings| RawDocumentEmbeddingChunk {
+                            model.encode_documents_raw(&text_refs).map(|embeddings| {
+                                RawDocumentEmbeddingChunk {
                                     chunk_index,
                                     start_offset,
                                     embeddings,
-                                })
+                                }
+                            })
                         } else {
                             let mut session = session_mutex.lock().unwrap();
                             encode_batch_with_session(

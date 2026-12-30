@@ -334,7 +334,9 @@ pub fn cmd_config(
         println!();
         println!("Use --k or --n to set values. Use 0 to reset to default.");
         println!("Use --fp32 or --int8 to change model precision.");
-        println!("Use --force-gpu, --force-cpu, or --default-acceleration to configure GPU/CPU mode.");
+        println!(
+            "Use --force-gpu, --force-cpu, or --default-acceleration to configure GPU/CPU mode."
+        );
         println!("Use --color <auto|always|never> to set default color output.");
         println!("Use --pool-factor to set embedding compression (1=disabled, 2+=enabled). Use 0 to reset.");
         println!("Use --parallel to set number of parallel ONNX sessions. Use 0 to reset to auto (CPU count).");

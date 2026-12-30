@@ -15,7 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// When to colorize output. Mirrors grep/ripgrep's `--color` values.
 #[derive(
-    Copy, Clone, Debug, PartialEq, Eq, Default, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+    Copy,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ColorChoice {
