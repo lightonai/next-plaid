@@ -1332,12 +1332,17 @@ impl IndexBuilder {
                 crate::onnx_runtime::ensure_onnx_runtime()
                     .context("Failed to initialize ONNX Runtime")?;
 
-                (
+                let sessions = if execution_provider == ExecutionProvider::CoreML {
+                    // CoreML duplicates its per-shape Espresso cache per session;
+                    // cap to 1 session even if `settings --parallel` is higher (#163).
+                    1
+                } else {
                     self.parallel_sessions.unwrap_or_else(|| {
                         default_index_parallel_sessions(execution_provider, num_units)
-                    }),
-                    execution_provider,
-                )
+                    })
+                };
+
+                (sessions, execution_provider)
             };
 
             // Print model info after ONNX runtime is initialized (and any potential re-exec)
