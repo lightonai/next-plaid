@@ -1347,7 +1347,11 @@ mod tests {
         let legacy_path = get_legacy_config_path().unwrap();
         assert_eq!(legacy_path, xdg_data.join("colgrep").join("config.json"));
         fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-        fs::write(&legacy_path, r#"{"default_k": 33, "relative_paths": false}"#).unwrap();
+        fs::write(
+            &legacy_path,
+            r#"{"default_k": 33, "relative_paths": false}"#,
+        )
+        .unwrap();
 
         let loaded = Config::load().unwrap();
         assert_eq!(loaded.get_default_k(), Some(33));
