@@ -1,14 +1,26 @@
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
 const FORCE_CPU_ENV_VARS: &[&str] = &["FORCE_CPU", "COLGREP_FORCE_CPU", "NEXT_PLAID_FORCE_CPU"];
 const FORCE_GPU_ENV_VARS: &[&str] = &["FORCE_GPU", "COLGREP_FORCE_GPU", "NEXT_PLAID_FORCE_GPU"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AccelerationMode {
     #[default]
     Auto,
     ForceCpu,
     ForceGpu,
+}
+
+impl AccelerationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccelerationMode::Auto => "auto",
+            AccelerationMode::ForceCpu => "force-cpu",
+            AccelerationMode::ForceGpu => "force-gpu",
+        }
+    }
 }
 
 fn env_var_is_truthy(name: &str) -> bool {

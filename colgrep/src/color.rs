@@ -14,7 +14,10 @@ use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// When to colorize output. Mirrors grep/ripgrep's `--color` values.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, Default, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum ColorChoice {
     /// Colorize only when stdout is a terminal and no env var disables it.
     #[default]
@@ -23,6 +26,16 @@ pub enum ColorChoice {
     Always,
     /// Never colorize — emit plain text with no ANSI escape sequences.
     Never,
+}
+
+impl ColorChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColorChoice::Auto => "auto",
+            ColorChoice::Always => "always",
+            ColorChoice::Never => "never",
+        }
+    }
 }
 
 /// Resolved decision, read by the syntax highlighter. Defaults to `true` so any output produced

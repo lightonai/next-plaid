@@ -1,6 +1,7 @@
 //! User configuration persistence
 //!
-//! Stores user preferences (like default model) in the colgrep data directory.
+//! Stores user preferences (like default model) in the colgrep config directory
+//! (`$XDG_CONFIG_HOME/colgrep/config.json`, or platform default).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +11,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "_cuda")]
-use crate::acceleration::{env_acceleration_mode_lossy, AccelerationMode};
+use crate::acceleration::env_acceleration_mode_lossy;
+use crate::acceleration::AccelerationMode;
+use crate::color::ColorChoice;
 use crate::index::paths::get_colgrep_data_dir;
 
 const CONFIG_FILE: &str = "config.json";
@@ -158,6 +161,14 @@ pub struct Config {
     )]
     pub agent: colgrep_agent::config::AgentSettings,
 
+    /// Execution acceleration mode override (`force-cpu`, `force-gpu`, or unset for `auto`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceleration: Option<AccelerationMode>,
+
+    /// Default color output preference (`auto`, `always`, `never`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorChoice>,
+
     /// Default number of results (-k)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_k: Option<usize>,
@@ -254,22 +265,28 @@ pub struct Config {
 }
 
 impl Config {
-    /// Load config from the colgrep data directory
-    /// Returns default config if file doesn't exist
+    /// Load config from the colgrep config directory, falling back to the legacy
+    /// data-directory location for pre-XDG installs.
+    /// Returns default config if neither file exists.
     pub fn load() -> Result<Self> {
         let path = get_config_path()?;
-        if !path.exists() {
-            return Ok(Self::default());
-        }
+        let load_path = if path.exists() {
+            path
+        } else {
+            match get_legacy_config_path() {
+                Ok(legacy) if legacy != path && legacy.exists() => legacy,
+                _ => return Ok(Self::default()),
+            }
+        };
 
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read config from {}", path.display()))?;
+        let content = fs::read_to_string(&load_path)
+            .with_context(|| format!("Failed to read config from {}", load_path.display()))?;
         let config: Config = serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+            .with_context(|| format!("Failed to parse config from {}", load_path.display()))?;
         Ok(config)
     }
 
-    /// Save config to the colgrep data directory
+    /// Save config to the colgrep config directory (`$XDG_CONFIG_HOME/colgrep/config.json`)
     pub fn save(&self) -> Result<()> {
         let path = get_config_path()?;
 
@@ -281,6 +298,42 @@ impl Config {
         let content = serde_json::to_string_pretty(self)?;
         fs::write(&path, content)?;
         Ok(())
+    }
+
+    /// Get the persisted acceleration mode override (default: `Auto`).
+    pub fn get_acceleration_mode(&self) -> AccelerationMode {
+        self.acceleration.unwrap_or_default()
+    }
+
+    /// Persist an acceleration mode override (`ForceCpu`, `ForceGpu`, or `Auto`).
+    pub fn set_acceleration_mode(&mut self, mode: AccelerationMode) {
+        self.acceleration = match mode {
+            AccelerationMode::Auto => None,
+            other => Some(other),
+        };
+    }
+
+    /// Clear the persisted acceleration mode override (revert to `Auto`).
+    pub fn clear_acceleration_mode(&mut self) {
+        self.acceleration = None;
+    }
+
+    /// Get the persisted color output choice (default: `Auto`).
+    pub fn get_color(&self) -> ColorChoice {
+        self.color.unwrap_or_default()
+    }
+
+    /// Persist a color output preference.
+    pub fn set_color(&mut self, choice: ColorChoice) {
+        self.color = match choice {
+            ColorChoice::Auto => None,
+            other => Some(other),
+        };
+    }
+
+    /// Clear the persisted color preference (revert to `Auto`).
+    pub fn clear_color(&mut self) {
+        self.color = None;
     }
 
     /// Get the default model, if set
@@ -471,7 +524,7 @@ impl Config {
         self.relative_paths = Some(relative);
     }
 
-    /// Clear the relative paths setting (revert to default: false)
+    /// Clear the relative paths setting (revert to default: true)
     pub fn clear_relative_paths(&mut self) {
         self.relative_paths = None;
     }
@@ -648,13 +701,32 @@ impl Config {
     }
 }
 
-/// Get the path to the config file
+/// Base config directory, honoring `XDG_CONFIG_HOME` on all platforms (including
+/// macOS, where `dirs::config_dir()` ignores it by design).
+/// Falls back to `dirs::config_dir()` (platform default) when unset or empty.
+pub fn xdg_config_home_or_default() -> Result<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Ok(PathBuf::from(xdg));
+        }
+    }
+    dirs::config_dir().context("Could not determine config directory")
+}
+
+/// Get the path to the config file (`$XDG_CONFIG_HOME/colgrep/config.json`, or platform default).
 pub fn get_config_path() -> Result<PathBuf> {
+    Ok(xdg_config_home_or_default()?
+        .join("colgrep")
+        .join(CONFIG_FILE))
+}
+
+/// Legacy config path under the data directory (`~/.local/share/colgrep/config.json`),
+/// checked as a read fallback so existing installs keep their settings transparently.
+pub fn get_legacy_config_path() -> Result<PathBuf> {
     let data_dir = get_colgrep_data_dir()?;
-    // Go up one level from indices directory
     let parent = data_dir
         .parent()
-        .context("Could not determine config directory")?;
+        .context("Could not determine legacy config directory")?;
     Ok(parent.join(CONFIG_FILE))
 }
 
@@ -1225,5 +1297,82 @@ mod tests {
             restored.force_include_dirs_for(Path::new("/project")),
             vec![PathBuf::from("corpus")]
         );
+    }
+
+    #[test]
+    fn test_config_acceleration_and_color_roundtrip() {
+        let mut config = Config::default();
+        assert_eq!(config.get_acceleration_mode(), AccelerationMode::Auto);
+        assert_eq!(config.get_color(), ColorChoice::Auto);
+
+        config.set_acceleration_mode(AccelerationMode::ForceGpu);
+        config.set_color(ColorChoice::Never);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"force-gpu\""));
+        assert!(json.contains("\"never\""));
+
+        let restored: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.get_acceleration_mode(), AccelerationMode::ForceGpu);
+        assert_eq!(restored.get_color(), ColorChoice::Never);
+
+        config.set_acceleration_mode(AccelerationMode::Auto);
+        config.set_color(ColorChoice::Auto);
+        let json_auto = serde_json::to_string(&config).unwrap();
+        assert!(!json_auto.contains("acceleration"));
+        assert!(!json_auto.contains("color"));
+    }
+
+    #[test]
+    fn test_config_xdg_path_and_legacy_fallback() {
+        use std::sync::{Mutex, OnceLock};
+        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+
+        let prev_cfg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
+        let prev_colgrep_data = std::env::var_os("COLGREP_DATA_DIR");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg_cfg = tmp.path().join("cfg");
+        let xdg_data = tmp.path().join("data");
+        std::env::set_var("XDG_CONFIG_HOME", &xdg_cfg);
+        std::env::set_var("XDG_DATA_HOME", &xdg_data);
+        std::env::remove_var("COLGREP_DATA_DIR");
+
+        // Primary path uses XDG_CONFIG_HOME
+        let cfg_path = get_config_path().unwrap();
+        assert_eq!(cfg_path, xdg_cfg.join("colgrep").join("config.json"));
+
+        // Legacy fallback loads from XDG_DATA_HOME/colgrep/config.json when new path doesn't exist
+        let legacy_path = get_legacy_config_path().unwrap();
+        assert_eq!(legacy_path, xdg_data.join("colgrep").join("config.json"));
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, r#"{"default_k": 33, "relative_paths": false}"#).unwrap();
+
+        let loaded = Config::load().unwrap();
+        assert_eq!(loaded.get_default_k(), Some(33));
+        assert!(!loaded.use_relative_paths());
+
+        // Saving writes to the XDG config path, which then takes precedence over legacy
+        let mut updated = loaded;
+        updated.set_default_k(77);
+        updated.save().unwrap();
+        assert!(cfg_path.exists());
+        let reloaded = Config::load().unwrap();
+        assert_eq!(reloaded.get_default_k(), Some(77));
+
+        // Restore env
+        match prev_cfg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_data {
+            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+        match prev_colgrep_data {
+            Some(v) => std::env::set_var("COLGREP_DATA_DIR", v),
+            None => std::env::remove_var("COLGREP_DATA_DIR"),
+        }
     }
 }
