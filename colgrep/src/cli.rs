@@ -547,113 +547,10 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
-// `Settings` carries every settings flag; the enum is parsed once per run.
-#[allow(clippy::large_enum_variant)]
 pub enum Commands {
     /// Search for code semantically (auto-indexes if needed)
     #[command(after_help = SEARCH_HELP)]
-    Search {
-        /// Natural language query (optional if -e pattern is provided)
-        #[arg(value_name = "QUERY", allow_hyphen_values = true)]
-        query: Option<String>,
-
-        /// Files or directories to search in (default: current directory)
-        #[arg(value_name = "PATH")]
-        paths: Vec<PathBuf>,
-
-        /// Number of results (default: 15, or 10 if -n is used)
-        #[arg(short = 'k', long = "results")]
-        top_k: Option<usize>,
-
-        /// ColBERT model HuggingFace ID or local path (uses saved preference if not specified)
-        #[arg(long)]
-        model: Option<String>,
-
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Search recursively (default behavior, for grep compatibility)
-        #[arg(short = 'r', long)]
-        recursive: bool,
-
-        /// Filter: search only files matching pattern (e.g., "*.py", "*.rs")
-        #[arg(long = "include", value_name = "PATTERN")]
-        include_patterns: Vec<String>,
-
-        /// List files only: show only filenames, not the matching code
-        #[arg(short = 'l', long = "files-only")]
-        files_only: bool,
-
-        /// Show full function/class content instead of just signature
-        #[arg(short = 'c', long = "content")]
-        show_content: bool,
-
-        /// Number of context lines to show (default: 6, or config value)
-        #[arg(short = 'n', long = "lines")]
-        context_lines: Option<usize>,
-
-        /// Text pattern: pre-filter using regex, then rank with semantic search
-        #[arg(short = 'e', long = "pattern", value_name = "PATTERN")]
-        text_pattern: Option<String>,
-
-        /// Use extended regular expressions (ERE) for -e pattern (now default, kept for compatibility)
-        #[arg(short = 'E', long = "extended-regexp")]
-        extended_regexp: bool,
-
-        /// Interpret -e pattern as fixed string, not regex (disables default regex mode)
-        #[arg(short = 'F', long = "fixed-strings")]
-        fixed_strings: bool,
-
-        /// Match whole words only for -e pattern
-        #[arg(short = 'w', long = "word-regexp")]
-        word_regexp: bool,
-
-        /// Match -e pattern case-sensitively (default is case-insensitive)
-        #[arg(short = 's', long = "case-sensitive")]
-        case_sensitive: bool,
-
-        /// Exclude files matching pattern (can be repeated)
-        #[arg(long = "exclude", value_name = "PATTERN")]
-        exclude_patterns: Vec<String>,
-
-        /// Exclude directories - supports literal names and glob patterns (can be repeated)
-        /// Examples: vendor, node_modules, */plugins, **/test_*, .claude/*
-        #[arg(long = "exclude-dir", value_name = "DIR")]
-        exclude_dirs: Vec<String>,
-
-        /// Only search code files, skip text/config files (md, txt, yaml, json, toml, etc.)
-        #[arg(long)]
-        code_only: bool,
-
-        /// Disable FTS5 hybrid search (use pure semantic search only)
-        #[arg(long = "semantic-only")]
-        no_fts: bool,
-
-        /// Hybrid search alpha: balance between keyword (0.0) and semantic (1.0). Default: 0.60.
-        #[arg(long, value_name = "FLOAT")]
-        alpha: Option<f32>,
-
-        /// Disable embedding pooling (use full embeddings, slower but more precise)
-        #[arg(long = "no-pool")]
-        no_pool: bool,
-
-        /// Set embedding pool factor (default: 2, higher = fewer embeddings = faster)
-        #[arg(long = "pool-factor", value_name = "FACTOR")]
-        pool_factor: Option<usize>,
-
-        /// Automatically confirm indexing without prompting (for large codebases > 10K code units)
-        #[arg(short = 'y', long = "yes")]
-        auto_confirm: bool,
-
-        /// Use strict batch-size batching instead of fixed dynamic GPU batching
-        #[arg(long = "static-batch")]
-        static_batch: bool,
-
-        /// Skip the automatic index update and search the existing index as-is
-        #[arg(long = "no-update")]
-        no_update: bool,
-    },
+    Search(Box<SearchArgs>),
 
     /// Show index status for a project
     #[command(after_help = STATUS_HELP)]
@@ -727,142 +624,253 @@ pub enum Commands {
 
     /// View or set configuration options (default k, n values)
     #[command(name = "settings", after_help = CONFIG_HELP)]
-    Settings {
-        /// Set default number of results (use 0 to reset to default)
-        #[arg(long = "k")]
-        default_k: Option<usize>,
+    Settings(Box<SettingsArgs>),
+}
 
-        /// Set default context lines (use 0 to reset to default)
-        #[arg(long = "n")]
-        default_n: Option<usize>,
+/// Arguments for `colgrep search` (boxed inside [`Commands::Search`] to keep
+/// the `Commands` enum small on the stack).
+#[derive(clap::Args)]
+pub struct SearchArgs {
+    /// Natural language query (optional if -e pattern is provided)
+    #[arg(value_name = "QUERY", allow_hyphen_values = true)]
+    pub query: Option<String>,
 
-        /// Force full-precision (FP32) model (model.onnx)
-        #[arg(long, conflicts_with = "int8")]
-        fp32: bool,
+    /// Files or directories to search in (default: current directory)
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
 
-        /// Use INT8 quantized model (faster inference)
-        #[arg(long, conflicts_with = "fp32")]
-        int8: bool,
+    /// Number of results (default: 15, or 10 if -n is used)
+    #[arg(short = 'k', long = "results")]
+    pub top_k: Option<usize>,
 
-        /// Reset model precision to the build default (FP32 on CUDA, INT8 otherwise)
-        #[arg(long = "default-precision", conflicts_with_all = ["fp32", "int8"])]
-        default_precision: bool,
+    /// ColBERT model HuggingFace ID or local path (uses saved preference if not specified)
+    #[arg(long)]
+    pub model: Option<String>,
 
-        /// Override the CoreML model cache directory (persists across runs).
-        /// CoreML already caches compiled models by default under
-        /// ~/Library/Caches/next-plaid/coreml; use this to choose another location (issue #129).
-        #[arg(long = "coreml-cache-dir", value_name = "PATH")]
-        coreml_cache_dir: Option<String>,
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
 
-        /// Clear the CoreML cache-dir override (revert to the default cache location)
-        #[arg(long = "clear-coreml-cache-dir", conflicts_with = "coreml_cache_dir")]
-        clear_coreml_cache_dir: bool,
+    /// Search recursively (default behavior, for grep compatibility)
+    #[arg(short = 'r', long)]
+    pub recursive: bool,
 
-        /// Set default pool factor for embedding compression (use 0 to reset to default 2)
-        /// Higher values = faster search, fewer embeddings. Use 1 to disable pooling.
-        #[arg(long = "pool-factor", value_name = "FACTOR")]
-        pool_factor: Option<usize>,
+    /// Filter: search only files matching pattern (e.g., "*.py", "*.rs")
+    #[arg(long = "include", value_name = "PATTERN")]
+    pub include_patterns: Vec<String>,
 
-        /// Set number of parallel ONNX sessions for encoding (use 0 to reset to auto = CPU count)
-        /// More sessions = faster encoding on multi-core systems.
-        #[arg(long = "parallel", value_name = "SESSIONS")]
-        parallel_sessions: Option<usize>,
+    /// List files only: show only filenames, not the matching code
+    #[arg(short = 'l', long = "files-only")]
+    pub files_only: bool,
 
-        /// Set batch size per encoding session (use 0 to reset to default 1)
-        /// Smaller batches work better with parallel sessions.
-        #[arg(long = "batch-size", value_name = "SIZE")]
-        batch_size: Option<usize>,
+    /// Show full function/class content instead of just signature
+    #[arg(short = 'c', long = "content")]
+    pub show_content: bool,
 
-        /// Set parser recursion depth guard (use 0 to reset to default 1024)
-        #[arg(long = "max-recursion-depth", value_name = "DEPTH")]
-        max_recursion_depth: Option<usize>,
+    /// Number of context lines to show (default: 6, or config value)
+    #[arg(short = 'n', long = "lines")]
+    pub context_lines: Option<usize>,
 
-        /// Enable verbose output by default (show full content with syntax highlighting)
-        #[arg(long)]
-        verbose: bool,
+    /// Text pattern: pre-filter using regex, then rank with semantic search
+    #[arg(short = 'e', long = "pattern", value_name = "PATTERN")]
+    pub text_pattern: Option<String>,
 
-        /// Disable verbose output (show compact filepath:lines format, this is the default)
-        #[arg(long = "no-verbose", conflicts_with = "verbose")]
-        no_verbose: bool,
+    /// Use extended regular expressions (ERE) for -e pattern (now default, kept for compatibility)
+    #[arg(short = 'E', long = "extended-regexp")]
+    pub extended_regexp: bool,
 
-        /// Reset acceleration mode to auto (clears persisted --force-gpu / --force-cpu)
-        #[arg(long = "default-acceleration", conflicts_with_all = ["force_cpu", "force_gpu"])]
-        default_acceleration: bool,
+    /// Interpret -e pattern as fixed string, not regex (disables default regex mode)
+    #[arg(short = 'F', long = "fixed-strings")]
+    pub fixed_strings: bool,
 
-        /// Show relative paths in search output (relative to current directory, default)
-        #[arg(long = "relative-paths", conflicts_with = "no_relative_paths")]
-        relative_paths: bool,
+    /// Match whole words only for -e pattern
+    #[arg(short = 'w', long = "word-regexp")]
+    pub word_regexp: bool,
 
-        /// Show absolute paths in search output
-        #[arg(long = "no-relative-paths", conflicts_with = "relative_paths")]
-        no_relative_paths: bool,
+    /// Match -e pattern case-sensitively (default is case-insensitive)
+    #[arg(short = 's', long = "case-sensitive")]
+    pub case_sensitive: bool,
 
-        /// Enable hybrid search (FTS5 keyword + ColBERT semantic fused with RRF, this is the default)
-        #[arg(long = "hybrid-search", conflicts_with = "no_hybrid_search")]
-        hybrid_search: bool,
+    /// Exclude files matching pattern (can be repeated)
+    #[arg(long = "exclude", value_name = "PATTERN")]
+    pub exclude_patterns: Vec<String>,
 
-        /// Disable hybrid search (use pure semantic search only)
-        #[arg(long = "no-hybrid-search", conflicts_with = "hybrid_search")]
-        no_hybrid_search: bool,
+    /// Exclude directories - supports literal names and glob patterns (can be repeated)
+    /// Examples: vendor, node_modules, */plugins, **/test_*, .claude/*
+    #[arg(long = "exclude-dir", value_name = "DIR")]
+    pub exclude_dirs: Vec<String>,
 
-        /// What the coding-agent hooks tell the assistant to search with: `hybrid` (plain colgrep,
-        /// plus `colgrep --agent` for behaviour questions once installed; the default),
-        /// `agent` (`colgrep --agent` as the search tool), `colgrep` (plain colgrep only),
-        /// or `default` to reset
-        #[arg(long = "hook-mode", value_name = "MODE", value_parser = ["hybrid", "agent", "colgrep", "default"])]
-        hook_mode: Option<String>,
+    /// Only search code files, skip text/config files (md, txt, yaml, json, toml, etc.)
+    #[arg(long)]
+    pub code_only: bool,
 
-        /// Set hybrid search alpha: balance between keyword (0.0) and semantic (1.0).
-        /// Default: 0.60. Use 0 to reset to default.
-        #[arg(long, value_name = "FLOAT")]
-        alpha: Option<f32>,
+    /// Disable FTS5 hybrid search (use pure semantic search only)
+    #[arg(long = "semantic-only")]
+    pub no_fts: bool,
 
-        /// Store document embeddings as 1-bit signs (binary quantization):
-        /// ~4x smaller indexes and faster search, small ranking-quality cost.
-        /// Existing indexes are re-embedded on their next update.
-        #[arg(long = "binary", conflicts_with = "no_binary")]
-        binary: bool,
+    /// Hybrid search alpha: balance between keyword (0.0) and semantic (1.0). Default: 0.60.
+    #[arg(long, value_name = "FLOAT")]
+    pub alpha: Option<f32>,
 
-        /// Store document embeddings as residual codes (this is the default)
-        #[arg(long = "no-binary", conflicts_with = "binary")]
-        no_binary: bool,
+    /// Disable embedding pooling (use full embeddings, slower but more precise)
+    #[arg(long = "no-pool")]
+    pub no_pool: bool,
 
-        /// Add patterns to ignore during indexing (on top of defaults)
-        /// Can be repeated. Examples: --ignore generated --ignore "*.pb.go"
-        #[arg(long = "ignore", value_name = "PATTERN")]
-        add_ignore: Vec<String>,
+    /// Set embedding pool factor (default: 2, higher = fewer embeddings = faster)
+    #[arg(long = "pool-factor", value_name = "FACTOR")]
+    pub pool_factor: Option<usize>,
 
-        /// Remove patterns from the extra ignore list
-        /// Can be repeated. Examples: --no-ignore generated
-        #[arg(long = "no-ignore", value_name = "PATTERN")]
-        remove_ignore: Vec<String>,
+    /// Automatically confirm indexing without prompting (for large codebases > 10K code units)
+    #[arg(short = 'y', long = "yes")]
+    pub auto_confirm: bool,
 
-        /// Force-include something the ignore rules exclude. An existing directory
-        /// inside an indexed project is registered for that project and indexed on
-        /// its next update — the only form that overrides .gitignore (`colgrep init
-        /// <dir>` does the same). Anything else is a global pattern applied to every
-        /// project's walk. Can be repeated.
-        /// Examples: --force-include ./corpus --force-include "*.gen.go"
-        #[arg(long = "force-include", value_name = "PATTERN_OR_DIR")]
-        add_force_include: Vec<String>,
+    /// Use strict batch-size batching instead of fixed dynamic GPU batching
+    #[arg(long = "static-batch")]
+    pub static_batch: bool,
 
-        /// Remove a force-include registration: a directory path unregisters that
-        /// project's directory (its files leave the index on the next update),
-        /// anything else is removed from the global pattern list. Can be repeated.
-        #[arg(long = "no-force-include", value_name = "PATTERN_OR_DIR")]
-        remove_force_include: Vec<String>,
+    /// Skip the automatic index update and search the existing index as-is
+    #[arg(long = "no-update")]
+    pub no_update: bool,
+}
 
-        /// Clear all custom ignore patterns (revert to defaults only)
-        #[arg(long = "clear-ignore")]
-        clear_ignore: bool,
+/// Arguments for `colgrep settings` (boxed inside [`Commands::Settings`] to keep
+/// the `Commands` enum small on the stack).
+#[derive(clap::Args)]
+pub struct SettingsArgs {
+    /// Set default number of results (use 0 to reset to default)
+    #[arg(long = "k")]
+    pub default_k: Option<usize>,
 
-        /// Clear all force-include patterns and directory registrations
-        #[arg(long = "clear-force-include")]
-        clear_force_include: bool,
+    /// Set default context lines (use 0 to reset to default)
+    #[arg(long = "n")]
+    pub default_n: Option<usize>,
 
-        #[command(flatten)]
-        agent: AgentSettingsArgs,
-    },
+    /// Force full-precision (FP32) model (model.onnx)
+    #[arg(long, conflicts_with = "int8")]
+    pub fp32: bool,
+
+    /// Use INT8 quantized model (faster inference)
+    #[arg(long, conflicts_with = "fp32")]
+    pub int8: bool,
+
+    /// Reset model precision to the build default (FP32 on CUDA, INT8 otherwise)
+    #[arg(long = "default-precision", conflicts_with_all = ["fp32", "int8"])]
+    pub default_precision: bool,
+
+    /// Override the CoreML model cache directory (persists across runs).
+    /// CoreML already caches compiled models by default under
+    /// ~/Library/Caches/next-plaid/coreml; use this to choose another location (issue #129).
+    #[arg(long = "coreml-cache-dir", value_name = "PATH")]
+    pub coreml_cache_dir: Option<String>,
+
+    /// Clear the CoreML cache-dir override (revert to the default cache location)
+    #[arg(long = "clear-coreml-cache-dir", conflicts_with = "coreml_cache_dir")]
+    pub clear_coreml_cache_dir: bool,
+
+    /// Set default pool factor for embedding compression (use 0 to reset to default 2)
+    /// Higher values = faster search, fewer embeddings. Use 1 to disable pooling.
+    #[arg(long = "pool-factor", value_name = "FACTOR")]
+    pub pool_factor: Option<usize>,
+
+    /// Set number of parallel ONNX sessions for encoding (use 0 to reset to auto = CPU count)
+    /// More sessions = faster encoding on multi-core systems.
+    #[arg(long = "parallel", value_name = "SESSIONS")]
+    pub parallel_sessions: Option<usize>,
+
+    /// Set batch size per encoding session (use 0 to reset to default 1)
+    /// Smaller batches work better with parallel sessions.
+    #[arg(long = "batch-size", value_name = "SIZE")]
+    pub batch_size: Option<usize>,
+
+    /// Set parser recursion depth guard (use 0 to reset to default 1024)
+    #[arg(long = "max-recursion-depth", value_name = "DEPTH")]
+    pub max_recursion_depth: Option<usize>,
+
+    /// Enable verbose output by default (show full content with syntax highlighting)
+    #[arg(long)]
+    pub verbose: bool,
+
+    /// Disable verbose output (show compact filepath:lines format, this is the default)
+    #[arg(long = "no-verbose", conflicts_with = "verbose")]
+    pub no_verbose: bool,
+
+    /// Reset acceleration mode to auto (clears persisted --force-gpu / --force-cpu)
+    #[arg(long = "default-acceleration", conflicts_with_all = ["force_cpu", "force_gpu"])]
+    pub default_acceleration: bool,
+
+    /// Show relative paths in search output (relative to current directory, default)
+    #[arg(long = "relative-paths", conflicts_with = "no_relative_paths")]
+    pub relative_paths: bool,
+
+    /// Show absolute paths in search output
+    #[arg(long = "no-relative-paths", conflicts_with = "relative_paths")]
+    pub no_relative_paths: bool,
+
+    /// Enable hybrid search (FTS5 keyword + ColBERT semantic fused with RRF, this is the default)
+    #[arg(long = "hybrid-search", conflicts_with = "no_hybrid_search")]
+    pub hybrid_search: bool,
+
+    /// Disable hybrid search (use pure semantic search only)
+    #[arg(long = "no-hybrid-search", conflicts_with = "hybrid_search")]
+    pub no_hybrid_search: bool,
+
+    /// What the coding-agent hooks tell the assistant to search with: `hybrid` (plain colgrep,
+    /// plus `colgrep --agent` for behaviour questions once installed; the default),
+    /// `agent` (`colgrep --agent` as the search tool), `colgrep` (plain colgrep only),
+    /// or `default` to reset
+    #[arg(long = "hook-mode", value_name = "MODE", value_parser = ["hybrid", "agent", "colgrep", "default"])]
+    pub hook_mode: Option<String>,
+
+    /// Set hybrid search alpha: balance between keyword (0.0) and semantic (1.0).
+    /// Default: 0.60. Use 0 to reset to default.
+    #[arg(long, value_name = "FLOAT")]
+    pub alpha: Option<f32>,
+
+    /// Store document embeddings as 1-bit signs (binary quantization):
+    /// ~4x smaller indexes and faster search, small ranking-quality cost.
+    /// Existing indexes are re-embedded on their next update.
+    #[arg(long = "binary", conflicts_with = "no_binary")]
+    pub binary: bool,
+
+    /// Store document embeddings as residual codes (this is the default)
+    #[arg(long = "no-binary", conflicts_with = "binary")]
+    pub no_binary: bool,
+
+    /// Add patterns to ignore during indexing (on top of defaults)
+    /// Can be repeated. Examples: --ignore generated --ignore "*.pb.go"
+    #[arg(long = "ignore", value_name = "PATTERN")]
+    pub add_ignore: Vec<String>,
+
+    /// Remove patterns from the extra ignore list
+    /// Can be repeated. Examples: --no-ignore generated
+    #[arg(long = "no-ignore", value_name = "PATTERN")]
+    pub remove_ignore: Vec<String>,
+
+    /// Force-include something the ignore rules exclude. An existing directory
+    /// inside an indexed project is registered for that project and indexed on
+    /// its next update — the only form that overrides .gitignore (`colgrep init
+    /// <dir>` does the same). Anything else is a global pattern applied to every
+    /// project's walk. Can be repeated.
+    /// Examples: --force-include ./corpus --force-include "*.gen.go"
+    #[arg(long = "force-include", value_name = "PATTERN_OR_DIR")]
+    pub add_force_include: Vec<String>,
+
+    /// Remove a force-include registration: a directory path unregisters that
+    /// project's directory (its files leave the index on the next update),
+    /// anything else is removed from the global pattern list. Can be repeated.
+    #[arg(long = "no-force-include", value_name = "PATTERN_OR_DIR")]
+    pub remove_force_include: Vec<String>,
+
+    /// Clear all custom ignore patterns (revert to defaults only)
+    #[arg(long = "clear-ignore")]
+    pub clear_ignore: bool,
+
+    /// Clear all force-include patterns and directory registrations
+    #[arg(long = "clear-force-include")]
+    pub clear_force_include: bool,
+
+    #[command(flatten)]
+    pub agent: AgentSettingsArgs,
 }
 
 /// `colgrep settings --agent-*`: configure the `--agent` model and harness.
@@ -983,9 +991,9 @@ mod tests {
     fn a_dash_query_works_on_the_search_subcommand_too() {
         let cli = Cli::try_parse_from(["colgrep", "search", "-k", "5", "--exclude flag"]).unwrap();
         match cli.command {
-            Some(super::Commands::Search { query, top_k, .. }) => {
-                assert_eq!(query.as_deref(), Some("--exclude flag"));
-                assert_eq!(top_k, Some(5));
+            Some(super::Commands::Search(args)) => {
+                assert_eq!(args.query.as_deref(), Some("--exclude flag"));
+                assert_eq!(args.top_k, Some(5));
             }
             _ => panic!("expected the search subcommand"),
         }
@@ -1027,16 +1035,13 @@ mod tests {
     fn settings_accepts_force_gpu_cpu_default_acceleration_and_color() {
         let cli = Cli::try_parse_from(["colgrep", "settings", "--force-gpu"]).unwrap();
         assert!(cli.force_gpu);
-        assert!(matches!(cli.command, Some(super::Commands::Settings { .. })));
+        assert!(matches!(cli.command, Some(super::Commands::Settings(_))));
 
         let cli = Cli::try_parse_from(["colgrep", "settings", "--default-acceleration"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(super::Commands::Settings {
-                default_acceleration: true,
-                ..
-            })
-        ));
+        match cli.command {
+            Some(super::Commands::Settings(args)) => assert!(args.default_acceleration),
+            _ => panic!("expected settings subcommand"),
+        }
 
         let cli = Cli::try_parse_from(["colgrep", "settings", "--color", "never"]).unwrap();
         assert_eq!(cli.color, Some(colgrep::color::ColorChoice::Never));
@@ -1049,5 +1054,18 @@ mod tests {
             "--default-acceleration"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn cli_parses_within_1mib_stack() {
+        // Regression test for #191: Windows debug builds only have a 1 MiB default stack.
+        let handle = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from(["colgrep", "settings", "--k", "10"]).unwrap();
+                assert!(matches!(cli.command, Some(super::Commands::Settings(_))));
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }
