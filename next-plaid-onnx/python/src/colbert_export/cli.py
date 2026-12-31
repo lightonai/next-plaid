@@ -88,7 +88,7 @@ Supported models:
     parser.add_argument(
         "--version",
         action="version",
-        version="%(prog)s 1.8.6",
+        version="%(prog)s 1.8.7",
     )
 
     args = parser.parse_args()
