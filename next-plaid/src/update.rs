@@ -15,7 +15,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use ndarray::{s, Array1, Array2, Axis};
+use ndarray::linalg::general_mat_mul;
+use ndarray::{s, Array1, Array2, ArrayView2, Axis};
 use rayon::prelude::*;
 
 use crate::codec::ResidualCodec;
@@ -419,9 +420,8 @@ pub fn update_cluster_threshold(
 // Centroid Expansion
 // ============================================================================
 
-const OUTLIER_CENTROID_TILE: usize = 8;
-const OUTLIER_EMBEDDING_TILE: usize = 64;
-const OUTLIER_BLOCKS_MIN_LEN: usize = 4;
+const OUTLIER_CENTROID_TILE: usize = 4096;
+const OUTLIER_EMBEDDING_TILE: usize = 256;
 const OUTLIER_THRESHOLD_RECHECK_REL_EPS: f32 = 1e-5;
 
 #[inline]
@@ -472,21 +472,15 @@ fn min_distance_sq_precise(row: &[f32], centroids_flat: &[f32], dim: usize) -> f
     min_dist_sq
 }
 
-/// Find outliers with a blocked raw-slice kernel over centroid tiles.
-///
-/// This avoids materializing the intermediate [batch, num_centroids] scores matrix,
-/// removes iterator overhead from the hot loop, and parallelizes across embedding blocks.
 /// Find embeddings whose minimum L2² distance to any centroid exceeds `threshold_sq`.
 ///
-/// Uses a tiled blocked loop instead of a full [n, k] similarity matrix:
+/// Uses tiled matrix products instead of a full [n, k] similarity matrix:
 ///   - Outer: blocks of OUTLIER_EMBEDDING_TILE embeddings (parallelized via rayon)
-///   - Inner: tiles of OUTLIER_CENTROID_TILE centroids
+///   - Inner: tiles of OUTLIER_CENTROID_TILE centroids, one GEMM each
 ///
-/// This avoids allocating O(n*k) memory and keeps the working set in L1/L2 cache.
-/// The dot-product loop (`dim_idx`) is the innermost to maximize sequential memory
-/// access across the embedding dimension. Borderline results (within 1% of the
-/// threshold) are rechecked in f64 to avoid false positives from f32 rounding.
-#[allow(clippy::needless_range_loop)]
+/// This avoids allocating O(n*k) memory. Borderline results (within
+/// OUTLIER_THRESHOLD_RECHECK_REL_EPS of the threshold) are rechecked in f64 to
+/// avoid false positives from f32 rounding.
 fn find_outliers(
     flat_embeddings: &Array2<f32>,
     centroids: &Array2<f32>,
@@ -524,68 +518,46 @@ fn find_outliers(
         .map(squared_norm)
         .collect();
 
-    let row_stride = dim * OUTLIER_EMBEDDING_TILE;
+    let centroids = ArrayView2::from_shape((k, dim), centroids_flat)
+        .expect("centroids_flat holds k rows of dim values");
+
     embeddings_flat
-        .par_chunks(row_stride)
-        .with_min_len(OUTLIER_BLOCKS_MIN_LEN)
+        .par_chunks(dim * OUTLIER_EMBEDDING_TILE)
         .enumerate()
         .flat_map_iter(|(block_idx, rows_block)| {
             let row_count = rows_block.len() / dim;
             let row_offset = block_idx * OUTLIER_EMBEDDING_TILE;
+            let rows = ArrayView2::from_shape((row_count, dim), rows_block)
+                .expect("rows_block holds whole rows");
 
             let mut min_dists = vec![f32::INFINITY; row_count];
             let emb_norms: Vec<f32> = rows_block.chunks_exact(dim).map(squared_norm).collect();
 
-            let mut centroid_idx = 0;
-            while centroid_idx + OUTLIER_CENTROID_TILE <= k {
-                let centroid_bases: [usize; OUTLIER_CENTROID_TILE] =
-                    std::array::from_fn(|j| (centroid_idx + j) * dim);
-
-                let mut dots = [[0.0f32; OUTLIER_CENTROID_TILE]; OUTLIER_EMBEDDING_TILE];
-
-                let mut dim_idx = 0;
-                while dim_idx < dim {
-                    let centroid_vals: [f32; OUTLIER_CENTROID_TILE] =
-                        std::array::from_fn(|j| centroids_flat[centroid_bases[j] + dim_idx]);
-
-                    for row_idx in 0..row_count {
-                        let x = rows_block[row_idx * dim + dim_idx];
-                        for j in 0..OUTLIER_CENTROID_TILE {
-                            dots[row_idx][j] += x * centroid_vals[j];
+            let mut dots = Array2::<f32>::zeros((row_count, OUTLIER_CENTROID_TILE.min(k)));
+            for (tile, tile_norms) in centroids
+                .axis_chunks_iter(Axis(0), OUTLIER_CENTROID_TILE)
+                .zip(centroid_norms_sq.chunks(OUTLIER_CENTROID_TILE))
+            {
+                let mut dots = dots.slice_mut(s![.., ..tile.nrows()]);
+                general_mat_mul(1.0, &rows, &tile.t(), 0.0, &mut dots);
+                for ((row, min_dist), emb_norm_sq) in
+                    dots.outer_iter().zip(&mut min_dists).zip(&emb_norms)
+                {
+                    let row = row.to_slice().expect("rows of dots are contiguous");
+                    // One running minimum per lane, so the scan vectorizes.
+                    let mut lanes = [*min_dist; 16];
+                    let (dot_chunks, dot_rest) = row.as_chunks::<16>();
+                    let (norm_chunks, norm_rest) = tile_norms.as_chunks::<16>();
+                    for (dots, norms) in dot_chunks.iter().zip(norm_chunks) {
+                        for ((lane, dot), norm) in lanes.iter_mut().zip(dots).zip(norms) {
+                            *lane = lane.min(emb_norm_sq + norm - 2.0 * dot);
                         }
                     }
-
-                    dim_idx += 1;
-                }
-
-                for row_idx in 0..row_count {
-                    let emb_norm_sq = emb_norms[row_idx];
-                    for j in 0..OUTLIER_CENTROID_TILE {
-                        let dist_sq = emb_norm_sq + centroid_norms_sq[centroid_idx + j]
-                            - 2.0 * dots[row_idx][j];
-                        min_dists[row_idx] = min_dists[row_idx].min(dist_sq);
+                    for (dot, norm) in dot_rest.iter().zip(norm_rest) {
+                        lanes[0] = lanes[0].min(emb_norm_sq + norm - 2.0 * dot);
                     }
+                    *min_dist = lanes.into_iter().fold(f32::INFINITY, f32::min);
                 }
-
-                centroid_idx += OUTLIER_CENTROID_TILE;
-            }
-
-            while centroid_idx < k {
-                let centroid = &centroids_flat[centroid_idx * dim..(centroid_idx + 1) * dim];
-                for row_idx in 0..row_count {
-                    let row = &rows_block[row_idx * dim..(row_idx + 1) * dim];
-                    let mut dot = 0.0f32;
-                    let mut dim_idx = 0;
-                    while dim_idx < dim {
-                        dot += row[dim_idx] * centroid[dim_idx];
-                        dim_idx += 1;
-                    }
-
-                    let dist_sq = emb_norms[row_idx] + centroid_norms_sq[centroid_idx] - 2.0 * dot;
-                    min_dists[row_idx] = min_dists[row_idx].min(dist_sq);
-                }
-
-                centroid_idx += 1;
             }
 
             min_dists
@@ -1210,6 +1182,38 @@ mod tests {
         // Only the point at (5,5) should be an outlier
         assert_eq!(outliers.len(), 1);
         assert_eq!(outliers[0], 2);
+    }
+
+    #[test]
+    fn find_outliers_matches_precise_distances_across_tiles() {
+        let mut state = 0x5EED_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        // Both sizes leave a ragged last tile.
+        let embeddings = Array2::from_shape_fn((OUTLIER_EMBEDDING_TILE + 44, 8), |_| next());
+        let centroids = Array2::from_shape_fn((OUTLIER_CENTROID_TILE + 5, 8), |_| next());
+        let distances: Vec<f32> = embeddings
+            .outer_iter()
+            .map(|row| {
+                min_distance_sq_precise(row.as_slice().unwrap(), centroids.as_slice().unwrap(), 8)
+            })
+            .collect();
+        let mut sorted = distances.clone();
+        sorted.sort_by(f32::total_cmp);
+        let threshold_sq = sorted[sorted.len() / 2];
+
+        let expected: Vec<usize> = (0..distances.len())
+            .filter(|&i| distances[i] > threshold_sq)
+            .collect();
+        assert_eq!(
+            find_outliers(&embeddings, &centroids, threshold_sq),
+            expected
+        );
+        assert!(!expected.is_empty());
     }
 
     #[test]
