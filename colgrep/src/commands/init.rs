@@ -4,11 +4,13 @@ use anyhow::{Context, Result};
 
 use crate::commands::search::{resolve_model, resolve_pool_factor};
 use colgrep::{
-    ensure_model, find_parent_index, index_exists, scan_reaches_subdir, Config, IndexBuilder,
+    ensure_model, find_parent_index, index_exists, scan_project_files, scan_reaches_subdir, Config,
+    IndexBuilder,
 };
 
 pub struct InitOptions<'a> {
     pub cli_model: Option<&'a str>,
+    pub dry_run: bool,
     pub no_pool: bool,
     pub pool_factor: Option<usize>,
     pub auto_confirm: bool,
@@ -75,24 +77,54 @@ pub fn cmd_init(path: &PathBuf, options: InitOptions<'_>) -> Result<()> {
             &covered,
         ) {
             config.add_force_include_dir(&info.project_path, &info.relative_subdir);
-            config
-                .save()
-                .context("Failed to persist force-included directory registration")?;
-            eprintln!(
-                "📌 {} is excluded by {}'s ignore rules — force-included it so this and every future rebuild index it.",
-                info.relative_subdir.display(),
-                info.project_path.display(),
-            );
-            eprintln!(
-                "   Undo with: colgrep settings --no-force-include {}",
-                path.display()
-            );
+            if !options.dry_run {
+                config
+                    .save()
+                    .context("Failed to persist force-included directory registration")?;
+            }
+            if options.dry_run {
+                eprintln!(
+                    "Dry run: would register {} as a force-included directory.",
+                    info.relative_subdir.display()
+                );
+            } else {
+                eprintln!(
+                    "📌 {} is excluded by {}'s ignore rules — force-included it so this and every future rebuild index it.",
+                    info.relative_subdir.display(),
+                    info.project_path.display(),
+                );
+                eprintln!(
+                    "   Undo with: colgrep settings --no-force-include {}",
+                    path.display()
+                );
+            }
         }
     }
     let effective_root = match &parent_info {
         Some(info) => info.project_path.clone(),
         None => path.clone(),
     };
+
+    if options.dry_run {
+        let (mut files, skipped) = scan_project_files(
+            &effective_root,
+            None,
+            &config.extra_ignore,
+            &config.force_include,
+            &config.force_include_dirs_for(&effective_root),
+        );
+        files.sort();
+        for file in &files {
+            println!("{}", file.display());
+        }
+        eprintln!(
+            "Dry run: {} eligible files in {} ({} skipped; no index or model changes)",
+            files.len(),
+            effective_root.display(),
+            skipped,
+        );
+        return Ok(());
+    }
 
     // Check if index already exists for the effective root
     let has_existing_index = index_exists(&effective_root, &model);

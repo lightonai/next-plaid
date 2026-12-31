@@ -2827,7 +2827,7 @@ impl IndexBuilder {
 /// consults the registrations, coverage survives incremental updates and full
 /// rebuilds alike — including the rebuilds an index-format bump or a
 /// `colgrep clear` forces.
-fn scan_project_files(
+pub fn scan_project_files(
     project_root: &Path,
     languages: Option<&[Language]>,
     extra_ignore: &[String],

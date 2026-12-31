@@ -356,6 +356,7 @@ fn main() -> Result<()> {
         Some(Commands::Init {
             path,
             model,
+            dry_run,
             no_pool,
             pool_factor,
             auto_confirm,
@@ -367,6 +368,7 @@ fn main() -> Result<()> {
             &path,
             InitOptions {
                 cli_model: model.as_deref(),
+                dry_run,
                 no_pool,
                 pool_factor,
                 auto_confirm,

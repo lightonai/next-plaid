@@ -171,6 +171,9 @@ EXAMPLES:
     # Build or update index for a specific project
     colgrep init ~/projects/myapp
 
+    # Preview eligible files without loading a model or modifying the index
+    colgrep init --dry-run
+
     # Force auto-confirm for large codebases
     colgrep init -y
 
@@ -616,6 +619,10 @@ pub enum Commands {
         /// ColBERT model HuggingFace ID or local path (uses saved preference if not specified)
         #[arg(long)]
         model: Option<String>,
+
+        /// List eligible files without loading a model or modifying the index
+        #[arg(long = "dry-run")]
+        dry_run: bool,
 
         /// Disable embedding pooling (use full embeddings, slower but more precise)
         #[arg(long = "no-pool")]
