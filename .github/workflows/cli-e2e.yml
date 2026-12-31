@@ -359,6 +359,15 @@ jobs:
           cd test_project
           echo "=== Testing search in specific subdirectory ==="
           ../target/release/colgrep "test authentication" ./tests -k 5
+          echo 'def scoped_refresh_probe(): pass' > tests/refresh_probe.py
+          echo 'def sibling_refresh_probe(): pass' > src/sibling_probe.py
+          ../target/release/colgrep -l -F -e scoped_refresh_probe ./tests | grep -F refresh_probe.py
+          # A root cache-only search would see the sibling if the scoped update indexed it.
+          cached=$(../target/release/colgrep --no-update -l -F -e sibling_refresh_probe .)
+          test -z "$cached"
+          : > tests/refresh_probe.py
+          cleared=$(../target/release/colgrep -l -F -e scoped_refresh_probe ./tests/refresh_probe.py)
+          test -z "$cleared"
           echo "Subdirectory search test completed"
 
       - name: Test clear command

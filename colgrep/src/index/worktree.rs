@@ -83,14 +83,27 @@ pub fn seed_candidates(project_root: &Path, model: &str) -> Result<Vec<SeedCandi
     let self_canon =
         std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
 
+    let roots = list_worktree_roots(project_root);
+    let Some(current_root) = roots
+        .iter()
+        .filter(|root| self_canon.starts_with(root))
+        .max_by_key(|root| root.components().count())
+    else {
+        return Ok(Vec::new());
+    };
+    let relative = self_canon.strip_prefix(current_root)?;
     let mut candidates = Vec::new();
-    for root in list_worktree_roots(project_root) {
-        if root == self_canon {
+    for root in &roots {
+        if root == current_root {
             continue;
         }
-        let index_dir = get_index_dir_for_project(&root, model)?;
+        // Stored file names are relative to the indexed directory. A sibling's
+        // whole-checkout index cannot seed an index of e.g. just its server/.
+        let mut source = root.clone();
+        source.extend(relative.iter());
+        let index_dir = get_index_dir_for_project(&source, model)?;
         candidates.push(SeedCandidate {
-            worktree_root: root,
+            worktree_root: root.clone(),
             index_dir,
         });
     }
@@ -221,6 +234,15 @@ mod tests {
         // The candidate's index dir is the deterministic dir for (main_root, model).
         let expected = get_index_dir_for_project(&main_canon, "lightonai/model").unwrap();
         assert_eq!(candidates[0].index_dir, expected);
+
+        let server = wt_path.join("server");
+        std::fs::create_dir(&server).unwrap();
+        let scoped = seed_candidates(&server, "lightonai/model").unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(
+            scoped[0].index_dir,
+            get_index_dir_for_project(&main_canon.join("server"), "lightonai/model").unwrap()
+        );
     }
 
     #[test]

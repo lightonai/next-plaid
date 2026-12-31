@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use colored::Colorize;
 
+use colgrep::index::paths::{find_cached_parent_index, try_acquire_index_lock};
 use colgrep::{
     acquire_index_lock, bre_to_ere, ensure_model, escape_literal_braces, find_parent_index,
     get_index_dir_for_project, get_vector_index_path, index_exists, is_text_format,
@@ -1161,9 +1162,15 @@ fn search_single_path(
 
     // Increment search count
     let index_dir = get_index_dir_for_project(&loaded.effective_root, &loaded.model)?;
-    if let Ok(mut state) = IndexState::load(&index_dir) {
-        state.increment_search_count();
-        let _ = state.save(&index_dir);
+    // A concurrent scoped refresh may have committed a different file map.
+    // Update the statistic under the same writer lock, or skip it when busy.
+    if let Ok(Some(_lock)) = try_acquire_index_lock(&index_dir) {
+        if let Ok(mut state) = IndexState::load(&index_dir) {
+            if state.index_format_version == colgrep::index::state::INDEX_FORMAT_VERSION {
+                state.increment_search_count();
+                let _ = state.save(&index_dir);
+            }
+        }
     }
 
     Ok(results)
@@ -1214,6 +1221,8 @@ pub(crate) fn load_index(
     let local_index_exists = index_exists(&search_path, &model);
     let parent_info = if local_index_exists {
         None
+    } else if no_update {
+        find_cached_parent_index(&search_path, &model)?
     } else {
         find_parent_index(&search_path, &model)?
     };
@@ -1233,6 +1242,10 @@ pub(crate) fn load_index(
         None => (search_path.clone(), None),
     };
 
+    // An include may widen the result filter, but auto-updates belong to the
+    // requested path, including a single file within an existing index.
+    let relative_path = path.strip_prefix(&effective_root)?;
+    let scoped_refresh = has_existing_index && !relative_path.as_os_str().is_empty();
     // Check if --include patterns would escape the subdirectory
     // If so, search the full project (still within the same index - effective_root)
     // This does NOT escape to a different or parent index, it only removes the subdir restriction
@@ -1268,7 +1281,12 @@ pub(crate) fn load_index(
         builder.set_dynamic_batch(!static_batch);
 
         // Try non-blocking index update
-        match builder.try_index(None, false) {
+        let update = if scoped_refresh {
+            builder.try_refresh_subpath(relative_path)
+        } else {
+            builder.try_index(None, false)
+        };
+        match update {
             // Indexing progress is shown by the bar, which clears itself when done.
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -1280,6 +1298,7 @@ pub(crate) fn load_index(
                     );
                 }
             }
+            Err(e) if scoped_refresh => return Err(e),
             Err(e) => {
                 let err_str = format!("{}", e);
                 let err_debug = format!("{:?}", e);
@@ -1409,6 +1428,14 @@ pub(crate) fn load_index(
                 return Err(e).with_context(|| {
                     "Index appears corrupted and --no-update prevents rebuilding it. \
                      Rerun without --no-update to repair the index."
+                });
+            }
+            if scoped_refresh {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Shared index requires repair. Run: colgrep init \"{}\"",
+                        effective_root.display()
+                    )
                 });
             }
             if !quiet {

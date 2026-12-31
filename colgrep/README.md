@@ -80,6 +80,8 @@ colgrep init -y  # auto-confirm for large codebases (>10K code units)
 colgrep "database connection pooling"
 ```
 
+With an existing project index, a search such as `colgrep "reconnect" ./server` refreshes only files under `server/`. A single-file search refreshes just that file. Automatic updates stay within the current Git checkout. Use `--no-update` to search the existing snapshot.
+
 Each result is a matching code unit, `path:start-end  Name` (up to 3 per file, best first; documents and loose code have no name):
 
 ```
