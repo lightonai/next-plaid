@@ -37,6 +37,7 @@ mod test_kotlin;
 mod test_latex;
 mod test_lua;
 mod test_luau;
+mod test_markdown;
 mod test_matlab;
 mod test_metal;
 mod test_nix;

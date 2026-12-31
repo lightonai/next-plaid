@@ -178,11 +178,11 @@ Each `CodeUnit` object has the following attributes:
 - **Svelte** (.svelte)
 - **HTML** (.html, .htm)
 
-### Text/Config Formats (document extraction)
+### Text/Config Formats
 
 - **LaTeX** (.tex, .sty, .cls, .bib)
 - **XML** (.xml, .xsd, .xslt, .xaml, .csproj, ...)
-- **Markdown** (.md)
+- **Markdown** (.md), split into sections by heading. Indexes built before this change keep one unit per unchanged markdown file; run `colgrep clear` once (or `colgrep clear --all`) to re-index.
 - **YAML** (.yaml, .yml)
 - **TOML** (.toml)
 - **JSON** (.json)

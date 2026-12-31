@@ -641,9 +641,13 @@ This is a paragraph.
 Some content here.
 "#;
     let units = extract_units(Path::new("README.md"), source, Language::Markdown);
-    assert_eq!(units.len(), 1);
-    assert_eq!(units[0].name, "README");
-    assert_eq!(units[0].unit_type, UnitType::Document);
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].name, "My Document");
+    assert_eq!(units[0].unit_type, UnitType::Section);
+    assert_eq!(units[0].parent_class, None);
+    assert_eq!(units[1].name, "Section 1");
+    assert_eq!(units[1].unit_type, UnitType::Section);
+    assert_eq!(units[1].parent_class.as_deref(), Some("My Document"));
 }
 
 #[test]
@@ -1711,9 +1715,10 @@ if __name__ == "__main__":
     verify_coverage_and_no_duplicates(source, Language::Python, "test.py");
 }
 
-/// `.jsonc`/`.json5` index like JSON and `.mdx` like Markdown: one document.
+/// `.jsonc`/`.json5` index like JSON (one document) and `.mdx` like Markdown
+/// (one section per heading).
 #[test]
-fn test_jsonc_json5_mdx_are_documents() {
+fn test_jsonc_json5_are_documents_and_mdx_is_markdown() {
     for (file, source, lang) in [
         (
             "tsconfig.jsonc",
@@ -1721,11 +1726,6 @@ fn test_jsonc_json5_mdx_are_documents() {
             Language::Json,
         ),
         ("config.json5", "{\n  unquoted: 'value',\n}", Language::Json),
-        (
-            "intro.mdx",
-            "# Intro\n\nimport X from './x'\n\n<X />",
-            Language::Markdown,
-        ),
     ] {
         assert_eq!(detect_language(Path::new(file)), Some(lang), "{file}");
         let units = extract_units(Path::new(file), source, lang);
@@ -1733,4 +1733,15 @@ fn test_jsonc_json5_mdx_are_documents() {
         assert_eq!(units[0].unit_type, UnitType::Document, "{file}");
         assert_eq!(units[0].code, source, "{file}");
     }
+
+    let source = "# Intro\n\nimport X from './x'\n\n<X />";
+    assert_eq!(
+        detect_language(Path::new("intro.mdx")),
+        Some(Language::Markdown)
+    );
+    let units = extract_units(Path::new("intro.mdx"), source, Language::Markdown);
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].name, "Intro");
+    assert_eq!(units[0].unit_type, UnitType::Section);
+    assert_eq!(units[0].code, source);
 }

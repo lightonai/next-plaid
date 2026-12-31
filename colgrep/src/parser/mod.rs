@@ -29,6 +29,7 @@ mod html;
 mod language;
 mod latex;
 mod lisp;
+mod markdown;
 mod matlab;
 mod metal;
 mod nix;
