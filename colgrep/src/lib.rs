@@ -41,9 +41,10 @@ pub use parser::{
 
 // Install commands for AI coding tools
 pub use install::{
-    install_claude_code, install_codex, install_copilot, install_hermes, install_kimi,
-    install_opencode, uninstall_all, uninstall_claude_code, uninstall_codex, uninstall_copilot,
-    uninstall_hermes, uninstall_kimi, uninstall_opencode,
+    install_antigravity, install_claude_code, install_codex, install_copilot, install_hermes,
+    install_kimi, install_opencode, install_pi, uninstall_all, uninstall_antigravity,
+    uninstall_claude_code, uninstall_codex, uninstall_copilot, uninstall_hermes, uninstall_kimi,
+    uninstall_opencode, uninstall_pi,
 };
 
 // Signal handling

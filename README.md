@@ -89,12 +89,15 @@ Each (project, model) pair has its own index directory, so switching models neve
 | Tool                    | Install                         |
 | ----------------------- | ------------------------------- |
 | Claude Code             | `colgrep --install-claude-code` |
+| Antigravity             | `colgrep --install-antigravity` |
 | OpenCode                | `colgrep --install-opencode`    |
+| Pi                      | `colgrep --install-pi`          |
 | Codex                   | `colgrep --install-codex`       |
 | GitHub Copilot (VS Code) | `colgrep --install-copilot`     |
 | Hermes                  | `colgrep --install-hermes`      |
+| Kimi Code               | `colgrep --install-kimi`        |
 
-> Restart your agent after installing. Claude Code has full hooks support; the other integrations install skills or instructions.
+> Restart your agent after installing. Claude Code, Antigravity, OpenCode, and Pi have full hooks support; the other integrations install skills or instructions.
 
 ### How it works
 

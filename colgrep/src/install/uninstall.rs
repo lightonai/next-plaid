@@ -8,8 +8,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{
-    uninstall_claude_code, uninstall_codex, uninstall_copilot, uninstall_hermes, uninstall_kimi,
-    uninstall_opencode,
+    uninstall_antigravity, uninstall_claude_code, uninstall_codex, uninstall_copilot,
+    uninstall_hermes, uninstall_kimi, uninstall_opencode, uninstall_pi,
 };
 
 /// Get the colgrep data directory (contains indices and config)
@@ -76,6 +76,17 @@ pub fn uninstall_all() -> Result<()> {
 fn uninstall_ai_tools() {
     println!("{}", "Removing from AI coding tools...".cyan());
 
+    // Antigravity
+    match uninstall_antigravity() {
+        Ok(()) => {}
+        Err(_) => {
+            println!(
+                "  {} Antigravity: not installed or already removed",
+                "-".dimmed()
+            );
+        }
+    }
+
     // Claude Code
     match uninstall_claude_code() {
         Ok(()) => {}
@@ -134,6 +145,14 @@ fn uninstall_ai_tools() {
                 "  {} Kimi Code: not installed or already removed",
                 "-".dimmed()
             );
+        }
+    }
+
+    // Pi
+    match uninstall_pi() {
+        Ok(()) => {}
+        Err(_) => {
+            println!("  {} Pi: not installed or already removed", "-".dimmed());
         }
     }
 

@@ -571,7 +571,9 @@ Config stored at `~/.config/colgrep/config.json` (honors `XDG_CONFIG_HOME`; exis
 | Agent                    | Install                         | Uninstall                         |
 | ------------------------ | ------------------------------- | --------------------------------- |
 | Claude Code              | `colgrep --install-claude-code` | `colgrep --uninstall-claude-code` |
+| Antigravity              | `colgrep --install-antigravity` | `colgrep --uninstall-antigravity` |
 | OpenCode                 | `colgrep --install-opencode`    | `colgrep --uninstall-opencode`    |
+| Pi                       | `colgrep --install-pi`          | `colgrep --uninstall-pi`          |
 | Codex                    | `colgrep --install-codex`       | `colgrep --uninstall-codex`       |
 | GitHub Copilot (VS Code) | `colgrep --install-copilot`     | `colgrep --uninstall-copilot`     |
 | Hermes                   | `colgrep --install-hermes`      | `colgrep --uninstall-hermes`      |
@@ -589,6 +591,29 @@ The Claude Code integration installs session and task hooks that:
 - Follow the [hook mode](#hook-mode): plain `colgrep`, `colgrep --agent`, or both (the default)
 
 This means Claude Code automatically uses `colgrep` as its primary search tool wherever it is ready to answer. Honors `CLAUDE_CONFIG_DIR` when set (defaults to `~/.claude`).
+
+### Antigravity Integration
+
+The Antigravity integration installs a native plugin at `~/.gemini/config/plugins/colgrep/` (honors `ANTIGRAVITY_CONFIG_DIR` when set) containing `plugin.json`, `skills/colgrep/SKILL.md`, and `hooks.json`:
+
+- `SessionStart` hook injects colgrep usage instructions as a `systemMessage` when the workspace is indexed or small enough (< 5,000 code blocks) to index on first search
+- `PreToolUse` hook on `invoke_subagent` propagates colgrep instructions into shell-capable subagent prompts via `overwrite`
+- Follows the [hook mode](#hook-mode): plain `colgrep`, `colgrep --agent`, or both (the default)
+
+### OpenCode Integration
+
+The OpenCode integration installs a plugin hook at `~/.config/opencode/plugins/colgrep.js` and a skill at `~/.config/opencode/skills/colgrep/SKILL.md` (honors `OPENCODE_CONFIG_DIR` when set):
+
+- Injects project-aware colgrep instructions via `experimental.chat.system.transform` and preserves them across compaction via `experimental.session.compacting`
+- Propagates colgrep instructions to spawned `task` subagents via `tool.execute.before`
+- Follows the [hook mode](#hook-mode) and removes any legacy colgrep block from `AGENTS.md`
+
+### Pi Integration
+
+The Pi integration installs an extension at `~/.pi/agent/extensions/colgrep.js` and a skill at `~/.pi/agent/skills/colgrep/SKILL.md` (honors `PI_CODING_AGENT_DIR` when set):
+
+- Subscribes to `before_agent_start` to inject project-aware colgrep instructions into the system prompt (using `event.systemPromptOptions.appendSystemPrompt` with a fallback for older Pi versions)
+- Follows the [hook mode](#hook-mode) and can be loaded immediately with `/reload`
 
 ### Kimi Code Integration
 

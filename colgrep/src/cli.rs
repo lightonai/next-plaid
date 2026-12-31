@@ -423,6 +423,14 @@ pub struct Cli {
     #[arg(long, value_name = "FLOAT")]
     pub alpha: Option<f32>,
 
+    /// Install colgrep as a plugin (skill + hooks) for Antigravity
+    #[arg(long = "install-antigravity")]
+    pub install_antigravity: bool,
+
+    /// Uninstall colgrep plugin from Antigravity
+    #[arg(long = "uninstall-antigravity")]
+    pub uninstall_antigravity: bool,
+
     /// Install colgrep as a plugin for Claude Code
     #[arg(long = "install-claude-code")]
     pub install_claude_code: bool,
@@ -471,6 +479,14 @@ pub struct Cli {
     #[arg(long = "uninstall-kimi")]
     pub uninstall_kimi: bool,
 
+    /// Install colgrep as an extension (hooks + skill) for Pi
+    #[arg(long = "install-pi")]
+    pub install_pi: bool,
+
+    /// Uninstall colgrep extension from Pi
+    #[arg(long = "uninstall-pi")]
+    pub uninstall_pi: bool,
+
     /// Download the local model behind `colgrep --agent` (~2.5 GB, once) and check it loads
     #[arg(long = "install-agent")]
     pub install_agent: bool,
@@ -486,6 +502,14 @@ pub struct Cli {
     /// Internal: Claude Code task hook (outputs JSON reminder for agent prompts)
     #[arg(long = "task-hook", hide = true)]
     pub task_hook: bool,
+
+    /// Internal: Antigravity SessionStart hook (outputs protojson injectSteps)
+    #[arg(long = "antigravity-session-hook", hide = true)]
+    pub antigravity_session_hook: bool,
+
+    /// Internal: Antigravity PreToolUse subagent hook (appends colgrep guidance to Prompt)
+    #[arg(long = "antigravity-subagent-hook", hide = true)]
+    pub antigravity_subagent_hook: bool,
 
     /// Disable embedding pooling (use full embeddings, slower but more precise)
     #[arg(long = "no-pool")]

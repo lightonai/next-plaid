@@ -11,15 +11,17 @@ use rayon::ThreadPoolBuilder;
 
 use colgrep::{
     acceleration::{apply_acceleration_mode, env_acceleration_mode, AccelerationMode},
-    color, install_claude_code, install_codex, install_copilot, install_hermes, install_kimi,
-    install_opencode, setup_signal_handler, uninstall_all, uninstall_claude_code, uninstall_codex,
-    uninstall_copilot, uninstall_hermes, uninstall_kimi, uninstall_opencode, Config,
+    color, install_antigravity, install_claude_code, install_codex, install_copilot,
+    install_hermes, install_kimi, install_opencode, install_pi, setup_signal_handler,
+    uninstall_all, uninstall_antigravity, uninstall_claude_code, uninstall_codex,
+    uninstall_copilot, uninstall_hermes, uninstall_kimi, uninstall_opencode, uninstall_pi, Config,
 };
 
 use cli::{Cli, Commands};
 use commands::{
-    cmd_agent, cmd_clear, cmd_config, cmd_init, cmd_install_agent, cmd_reset_stats, cmd_search,
-    cmd_session_hook, cmd_set_model, cmd_stats, cmd_status, cmd_task_hook, cmd_update, InitOptions,
+    cmd_agent, cmd_antigravity_session_hook, cmd_antigravity_subagent_hook, cmd_clear, cmd_config,
+    cmd_init, cmd_install_agent, cmd_reset_stats, cmd_search, cmd_session_hook, cmd_set_model,
+    cmd_stats, cmd_status, cmd_task_hook, cmd_update, InitOptions,
 };
 
 /// Apply the persisted CoreML model cache directory (issue #129).
@@ -163,12 +165,28 @@ fn main() -> Result<()> {
         return uninstall_hermes();
     }
 
+    if cli.install_antigravity {
+        return install_antigravity();
+    }
+
+    if cli.uninstall_antigravity {
+        return uninstall_antigravity();
+    }
+
     if cli.install_kimi {
         return install_kimi();
     }
 
     if cli.uninstall_kimi {
         return uninstall_kimi();
+    }
+
+    if cli.install_pi {
+        return install_pi();
+    }
+
+    if cli.uninstall_pi {
+        return uninstall_pi();
     }
 
     if cli.uninstall {
@@ -181,6 +199,14 @@ fn main() -> Result<()> {
 
     if cli.task_hook {
         return cmd_task_hook();
+    }
+
+    if cli.antigravity_session_hook {
+        return cmd_antigravity_session_hook();
+    }
+
+    if cli.antigravity_subagent_hook {
+        return cmd_antigravity_subagent_hook();
     }
 
     if cli.stats {

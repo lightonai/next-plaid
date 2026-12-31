@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -150,6 +151,170 @@ pub fn cmd_task_hook() -> Result<()> {
     Ok(())
 }
 
+/// Read stdin when piped (non-TTY), returning an empty string on interactive calls or errors.
+fn read_piped_stdin() -> String {
+    if std::io::stdin().is_terminal() {
+        return String::new();
+    }
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    buf
+}
+
+/// Resolve the project workspace root from an Antigravity hook stdin JSON payload.
+///
+/// Antigravity executes hook commands with cwd set to the directory containing
+/// `hooks.json` rather than the workspace root, passing the workspace via
+/// `cwd` and `workspacePaths` on stdin.
+fn extract_antigravity_project_root(payload: &serde_json::Value) -> Option<PathBuf> {
+    if let Some(cwd) = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(cwd));
+    }
+    payload
+        .get("workspacePaths")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Build the Antigravity `SessionStart` protojson response.
+fn antigravity_session_response(
+    should_inject: bool,
+    mode: HookMode,
+    agent_is_ready: bool,
+) -> serde_json::Value {
+    if !should_inject {
+        return serde_json::json!({});
+    }
+    serde_json::json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": session_context(mode, agent_is_ready),
+                }
+            }
+        ]
+    })
+}
+
+/// Antigravity `SessionStart` hook - outputs protojson `injectSteps` with colgrep instructions.
+pub fn cmd_antigravity_session_hook() -> Result<()> {
+    let raw = read_piped_stdin();
+    let payload: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    let project_root = match extract_antigravity_project_root(&payload) {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+
+    let response = antigravity_session_response(
+        should_inject_colgrep_context(&project_root),
+        hook_mode(),
+        agent_ready(),
+    );
+    println!("{}", serde_json::to_string(&response)?);
+    Ok(())
+}
+
+/// Concise instructions appended to Antigravity subagent prompts via `PreToolUse` `overwrite`.
+fn antigravity_subagent_appendix(mode: HookMode, agent_is_ready: bool) -> String {
+    match (mode, agent_is_ready) {
+        (HookMode::Agent, true) => ANTIGRAVITY_SUBAGENT_AGENT_ONLY.to_string(),
+        (HookMode::Hybrid, true) => {
+            format!("{ANTIGRAVITY_SUBAGENT_BASE}{TASK_AGENT_COMMAND}{ANTIGRAVITY_SUBAGENT_FOOTER}")
+        }
+        _ => format!("{ANTIGRAVITY_SUBAGENT_BASE}{ANTIGRAVITY_SUBAGENT_FOOTER}"),
+    }
+}
+
+/// Build the Antigravity `PreToolUse` (`invoke_subagent`) protojson response.
+fn antigravity_subagent_response(
+    payload: &serde_json::Value,
+    should_inject: bool,
+    mode: HookMode,
+    agent_is_ready: bool,
+) -> serde_json::Value {
+    let allow = serde_json::json!({ "decision": "allow" });
+    if !should_inject {
+        return allow;
+    }
+
+    let args = match payload.get("toolCall").and_then(|tc| tc.get("args")) {
+        Some(a) => a,
+        None => return allow,
+    };
+
+    // Skip read-only / non-shell built-in subagent types that cannot invoke `colgrep`.
+    if let Some(type_name) = args.get("TypeName").and_then(|v| v.as_str()) {
+        if matches!(type_name, "research" | "image-generator") {
+            return allow;
+        }
+    }
+
+    let prompt = match args.get("Prompt").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return allow,
+    };
+
+    // Idempotent: do not duplicate if the caller already mentioned colgrep.
+    if prompt.to_ascii_lowercase().contains("colgrep") {
+        return allow;
+    }
+
+    let rewritten = format!(
+        "{prompt}\n\n{}",
+        antigravity_subagent_appendix(mode, agent_is_ready)
+    );
+    serde_json::json!({
+        "decision": "allow",
+        "overwrite": {
+            "Prompt": rewritten,
+        }
+    })
+}
+
+/// Antigravity `PreToolUse` hook on `invoke_subagent` - appends colgrep guidance to subagent prompts.
+pub fn cmd_antigravity_subagent_hook() -> Result<()> {
+    let raw = read_piped_stdin();
+    let payload: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    let project_root = match extract_antigravity_project_root(&payload) {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+
+    let response = antigravity_subagent_response(
+        &payload,
+        should_inject_colgrep_context(&project_root),
+        hook_mode(),
+        agent_ready(),
+    );
+    println!("{}", serde_json::to_string(&response)?);
+    Ok(())
+}
+
+const ANTIGRAVITY_SUBAGENT_AGENT_ONLY: &str = concat!(
+    "Note: This workspace has `colgrep --agent` installed. ",
+    "If you have shell command access, use `colgrep --agent \"<question>\"` as your primary code-search tool ",
+    "(never run it in the background; wait for the result)."
+);
+
+const ANTIGRAVITY_SUBAGENT_BASE: &str = concat!(
+    "Note: This workspace has `colgrep` installed for semantic + regex code search. ",
+    "If you have shell command access, prefer `colgrep` over plain grep/find:\n",
+    "- Semantic search: `colgrep \"error handling\" -k 10`\n",
+    "- Regex + semantic: `colgrep -e \"fn.*auth\" \"authentication\"`\n",
+);
+
+const ANTIGRAVITY_SUBAGENT_FOOTER: &str =
+    "- Never run `colgrep` in background mode; wait for the result.";
+
 /// The PreToolUse (Task) context for the hook mode; `colgrep --agent` is only listed when
 /// it is ready to use.
 fn task_context(mode: HookMode, agent_ready: bool) -> String {
@@ -247,5 +412,101 @@ mod tests {
         assert_eq!(Config::default().hook_mode(), HookMode::Hybrid);
         assert_eq!("AGENT".parse::<HookMode>(), Ok(HookMode::Agent));
         assert!("both".parse::<HookMode>().is_err());
+    }
+
+    #[test]
+    fn antigravity_project_root_prefers_cwd_then_workspace_paths() {
+        let with_cwd = serde_json::json!({
+            "cwd": "/repo/sub",
+            "workspacePaths": ["/repo"]
+        });
+        assert_eq!(
+            extract_antigravity_project_root(&with_cwd),
+            Some(PathBuf::from("/repo/sub"))
+        );
+
+        let with_ws_only = serde_json::json!({
+            "cwd": "",
+            "workspacePaths": ["/repo"]
+        });
+        assert_eq!(
+            extract_antigravity_project_root(&with_ws_only),
+            Some(PathBuf::from("/repo"))
+        );
+
+        assert_eq!(
+            extract_antigravity_project_root(&serde_json::json!({})),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_session_response_matches_protojson_contract() {
+        assert_eq!(
+            antigravity_session_response(false, HookMode::Hybrid, false),
+            serde_json::json!({})
+        );
+
+        let resp = antigravity_session_response(true, HookMode::Hybrid, true);
+        let msg = resp["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("nested systemMessage string");
+        assert!(msg.contains("Use `colgrep` as your primary search tool"));
+        assert!(msg.contains("colgrep --agent \""));
+        // Strict protojson: only `injectSteps` at top level
+        assert_eq!(resp.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn antigravity_subagent_response_rewrites_shell_capable_prompts_only() {
+        let self_payload = serde_json::json!({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "TypeName": "self",
+                    "Role": "Fixer",
+                    "Prompt": "Find and fix the parser bug."
+                }
+            }
+        });
+
+        // Disabled when project should not inject
+        let no_inject =
+            antigravity_subagent_response(&self_payload, false, HookMode::Hybrid, false);
+        assert_eq!(no_inject, serde_json::json!({"decision": "allow"}));
+
+        // Rewrites Prompt via overwrite when enabled
+        let rewritten = antigravity_subagent_response(&self_payload, true, HookMode::Hybrid, true);
+        assert_eq!(rewritten["decision"], "allow");
+        let new_prompt = rewritten["overwrite"]["Prompt"].as_str().unwrap();
+        assert!(new_prompt.starts_with("Find and fix the parser bug."));
+        assert!(new_prompt.contains("colgrep"));
+        assert!(new_prompt.contains("colgrep --agent"));
+
+        // Skips read-only research and image-generator subagents
+        for skip_type in ["research", "image-generator"] {
+            let p = serde_json::json!({
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": { "TypeName": skip_type, "Prompt": "Investigate auth." }
+                }
+            });
+            assert_eq!(
+                antigravity_subagent_response(&p, true, HookMode::Hybrid, true),
+                serde_json::json!({"decision": "allow"})
+            );
+        }
+
+        // Idempotent when Prompt already mentions colgrep
+        let already = serde_json::json!({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": { "TypeName": "self", "Prompt": "Use ColGrep to find auth." }
+            }
+        });
+        assert_eq!(
+            antigravity_subagent_response(&already, true, HookMode::Hybrid, true),
+            serde_json::json!({"decision": "allow"})
+        );
     }
 }
