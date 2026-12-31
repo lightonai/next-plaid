@@ -891,6 +891,18 @@ fn par_cdot(query: &Array2<f32>, centroids: &ArrayView2<f32>) -> Array2<f32> {
     out
 }
 
+/// The distinct centroids among `codes`, ascending. A subset can hold millions
+/// of token codes, so they are marked in one flag per centroid, not hashed.
+fn distinct_centroids(codes: impl Iterator<Item = i64>, num_centroids: usize) -> Vec<u32> {
+    let mut seen = vec![false; num_centroids];
+    for code in codes {
+        seen[code as usize] = true;
+    }
+    (0..num_centroids as u32)
+        .filter(|&c| seen[c as usize])
+        .collect()
+}
+
 /// Index of the smallest value in a short slice (probe top-k bookkeeping).
 #[inline]
 fn argmin_f32(vals: &[f32]) -> usize {
@@ -970,20 +982,16 @@ fn stage1_shortlist(
     // When subset is provided, pre-compute eligible centroids: only those containing
     // at least one embedding from a subset document. Centroids without subset docs
     // can't contribute candidates, so skipping them is a pure optimization.
-    let eligible_centroids: Option<HashSet<usize>> = subset.map(|subset_docs| {
-        let mut centroids = HashSet::new();
-        for &doc_id in subset_docs {
-            let doc_idx = doc_id as usize;
-            if doc_idx < index.doc_lengths.len() {
-                let start = index.doc_offsets[doc_idx];
-                let end = index.doc_offsets[doc_idx + 1];
-                let codes = index.mmap_codes.slice(start, end);
-                for &c in codes.iter() {
-                    centroids.insert(c as usize);
-                }
-            }
-        }
-        centroids
+    let eligible_centroids: Option<Vec<u32>> = subset.map(|subset_docs| {
+        let codes = subset_docs
+            .iter()
+            .map(|&doc_id| doc_id as usize)
+            .filter(|&doc_idx| doc_idx < index.doc_lengths.len())
+            .flat_map(|doc_idx| {
+                let (start, end) = (index.doc_offsets[doc_idx], index.doc_offsets[doc_idx + 1]);
+                index.mmap_codes.slice(start, end)
+            });
+        distinct_centroids(codes, num_centroids)
     });
 
     // When pre-filtering, scale n_ivf_probe by the document ratio to compensate
@@ -1037,7 +1045,7 @@ fn stage1_shortlist(
                     // Subset path: unchanged partial selection over the
                     // eligible pool.
                     idx_buf.clear();
-                    idx_buf.extend(eligible.iter().map(|&c| c as u32));
+                    idx_buf.extend_from_slice(eligible);
                     let n_probe = effective_n_ivf_probe.min(idx_buf.len());
                     // n_probe == 0 must skip the select: `n_probe - 1`
                     // underflows (the no-subset scan handles 0 internally).
@@ -1372,6 +1380,15 @@ mod tests {
         for (a, b) in expect.iter().zip(got.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn distinct_centroids_are_ascending_without_repeats() {
+        assert_eq!(
+            distinct_centroids([4, 0, 4, 9, 0].into_iter(), 10),
+            [0, 4, 9]
+        );
+        assert!(distinct_centroids(std::iter::empty(), 10).is_empty());
     }
 
     #[test]
